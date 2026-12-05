@@ -14,10 +14,10 @@ The hosted Satchel app (sign-in, setup app) is built on this SDK.
 ## Install
 
 ```sh
-npm install github:jeffch4n/satchel-sdk#v0.1.0
+npm install github:jeffch4n/satchel-sdk
 ```
 
-It builds on install. Node 20 or later.
+It builds on install. Node 20 or later. To pin a version, add `#<commit>` or, once releases are tagged, `#v0.1.0`.
 
 ## Use it as a library
 
