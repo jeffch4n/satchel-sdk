@@ -237,7 +237,13 @@ export interface Manifest {
   createdAt: string;
   grants: AgentGrant[];
   /** Absent in older manifests, which read as a private space. */
-  space?: { id: string; name: string; kind: SpaceKind };
+  space?: {
+    id: string;
+    name: string;
+    kind: SpaceKind;
+    /** Shared space: its owner deleted it (ISO 8601). Members' links drop it on their next visit. */
+    deletedAt?: string;
+  };
   /** Private space: who this Satchel belongs to. */
   owner?: { memberId: string; name: string };
   /** Shared space: its members. */

@@ -9,6 +9,7 @@
 //   npx tsx --env-file=.env scripts/space.ts join-postgres <credential> <member postgres url> <schema> "<your name>"
 //   npx tsx --env-file=.env scripts/space.ts remove <credential> <space> <member name or id> [db role]
 //   npx tsx --env-file=.env scripts/space.ts leave <credential> <space>
+//   npx tsx --env-file=.env scripts/space.ts delete <credential> <space>      (owner only; deletes it for everyone)
 //
 // Printed connection URLs are secrets: send them privately, never commit them.
 import pg from "pg";
@@ -18,7 +19,8 @@ import { Satchel } from "../src/core/satchel.js";
 import { openCredential, openTarget, parseKey } from "../src/server/credentials.js";
 import { depsFromEnv } from "../src/server/handler.js";
 import { followMove } from "../src/server/move.js";
-import { createPostgresMember, createSpace, dropPostgresMember, joinSpace, leaveSpace } from "../src/server/spaces.js";
+import { auth as googleAuth } from "@googleapis/sheets";
+import { createPostgresMember, createSpace, deleteSpace, dropPostgresMember, joinSpace, leaveSpace } from "../src/server/spaces.js";
 
 const [command, ...args] = process.argv.slice(2);
 const key = parseKey(process.env.SATCHEL_SECRET);
@@ -118,6 +120,41 @@ try {
         },
       });
       console.log(`Left ${spaceName}. Your own Satchel is unchanged.`);
+      break;
+    }
+    case "delete": {
+      const [credential, spaceName] = args;
+      if (!credential || !spaceName) usage();
+      const result = await deleteSpace({
+        priv: await own(credential),
+        spaceId: spaceName,
+        key,
+        openSpace: async (t) => {
+          const opened = await deps.openStorage(t);
+          if (opened.close) closers.push(opened.close);
+          return opened.adapter;
+        },
+        remove: {
+          trashSheet: async (t) => {
+            // Move the sheet to the owner's Drive trash (the drive.file scope covers sheets Satchel made).
+            const oauth = new googleAuth.OAuth2(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET);
+            oauth.setCredentials({ refresh_token: t.refreshToken });
+            const token = (await oauth.getAccessToken()).token;
+            const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(t.spreadsheetId)}`, {
+              method: "PATCH",
+              headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+              body: JSON.stringify({ trashed: true }),
+            });
+            if (!res.ok) throw new Error(`Google Drive said ${res.status}`);
+          },
+          postgres: (url) => {
+            const pool = new pg.Pool({ connectionString: url });
+            closers.push(() => pool.end());
+            return { query: (sql) => pool.query(sql) };
+          },
+        },
+      });
+      console.log(`Deleted ${result.name} for everyone. ${result.storage}`);
       break;
     }
     default:

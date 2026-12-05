@@ -6,11 +6,13 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import {
   createPostgresMember,
   createSpace,
+  deleteSpace,
   dropPostgresMember,
   FakeSheetsClient,
   handleMcpRequest,
   joinSpace,
   leaveSpace,
+  MemoryAdapter,
   PostgresAdapter,
   Satchel,
   sealCredential,
@@ -275,6 +277,39 @@ describe("shared spaces", () => {
     expect((await alexMuse("satchel_spaces")).json()).toHaveLength(1);
   });
 
+  it("lets only the owner delete a space, which cuts everyone off and drops it from members' Satchels", async () => {
+    const { connect, home, jeff, alex, link, sheets } = await household();
+    await home.write({ type: "preference", title: "No peanuts in the house" }, { agent: USER });
+    const alexMuse = await connect("alex", "muse");
+    expect((await alexMuse("satchel_list", { space: "Home" })).json()).toHaveLength(1);
+    const openSpace = async (t: StorageTarget) => new SheetsAdapter(sheets.get((t as { spreadsheetId: string }).spreadsheetId)!);
+    const trashed: string[] = [];
+    const remove = { trashSheet: async (t: { spreadsheetId: string }) => void trashed.push(t.spreadsheetId) };
+
+    await expect(deleteSpace({ priv: alex, key, spaceId: "Home", openSpace, remove })).rejects.toThrow("Only the space's owner");
+    await expect(leaveSpace({ priv: jeff, key, spaceId: link.id, openSpace })).rejects.toThrow("delete it instead");
+
+    const result = await deleteSpace({ priv: jeff, key, spaceId: "home", openSpace, remove });
+    expect(result.storage).toContain("Google Drive trash");
+    expect(trashed).toEqual(["home"]);
+    expect((await jeff.manifest()).spaces).toEqual([]);
+    const after = await home.manifest();
+    expect(after.space?.deletedAt).toBeTruthy();
+    expect([after.members, after.grants]).toEqual([[], []]);
+
+    // Alex's assistant can't use it any more, and Alex's Satchel drops it on that call.
+    const res = await alexMuse("satchel_list", { space: "Home" });
+    expect([res.isError, res.text]).toEqual([true, "This space was deleted by its owner"]);
+    expect((await alex.manifest()).spaces).toEqual([]);
+    await expect(joinSpace({ priv: alex, key, yourName: "Alex", space: { adapter: new SheetsAdapter(sheets.get("home")!), target: { kind: "google-sheets", spreadsheetId: "home", refreshToken: "rt-alex" } } })).rejects.toThrow("deleted");
+  });
+
+  it("lets a member leave a space that can't be reached any more", async () => {
+    const { alex, link } = await household();
+    await leaveSpace({ priv: alex, spaceId: link.id, key, openSpace: async () => { throw new Error("gone"); } });
+    expect((await alex.manifest()).spaces).toEqual([]);
+  });
+
   it("recalls inside the named space and never another person's private context", async () => {
     const { connect, jeff, home } = await household();
     await jeff.write({ type: "memory", title: "Lisbon tram schedule", body: "Buy a viva viagem card" }, { agent: USER });
@@ -351,6 +386,43 @@ describe.skipIf(!url)("Postgres shared space logins", () => {
       const gone = new pg.Pool({ connectionString: member.url });
       await expect(gone.query("SELECT 1")).rejects.toThrow();
       await gone.end();
+    } finally {
+      await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+      await pool.end();
+    }
+  });
+  it("deletes a Postgres space: drops its schema and the members' logins", async () => {
+    const pool = new pg.Pool({ connectionString: url });
+    const schema = `space_del_${Date.now()}`;
+    try {
+      const jeff = new Satchel(new MemoryAdapter());
+      const alex = new Satchel(new MemoryAdapter());
+      for (const s of [jeff, alex]) await s.init();
+      const adapters: PostgresAdapter[] = [];
+      const openSpace = async (t: StorageTarget) => {
+        if (t.kind !== "postgres") throw new Error("unexpected");
+        const a = new PostgresAdapter({ connection: t.url, schema: t.schema! });
+        adapters.push(a);
+        return a;
+      };
+      const owner = (await openSpace({ kind: "postgres", url: url!, schema })) as PostgresAdapter;
+      await owner.init();
+      await createSpace({ priv: jeff, key, spaceName: "Home", yourName: "Jeff", space: { adapter: owner, target: { kind: "postgres", url: url!, schema } } });
+      const login = await createPostgresMember({ ownerUrl: url!, schema, query: (sql) => pool.query(sql) });
+      await joinSpace({ priv: alex, key, yourName: "Alex", space: { adapter: await openSpace({ kind: "postgres", url: login.url, schema }), target: { kind: "postgres", url: login.url, schema } } });
+      const m = (await owner.getManifest())!;
+      await owner.setManifest({ ...m, members: m.members!.map((x) => (x.role === "owner" ? x : { ...x, dbRole: login.role })) });
+
+      const result = await deleteSpace({ priv: jeff, key, spaceId: "Home", openSpace, remove: { postgres: () => ({ query: (sql) => pool.query(sql) }) } });
+      expect(result.storage).toContain(`Schema ${schema}`);
+      for (const a of adapters) await a.close().catch(() => undefined);
+      expect((await pool.query("SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rowCount).toBe(0);
+      expect((await pool.query("SELECT 1 FROM pg_roles WHERE rolname = $1", [login.role])).rowCount).toBe(0);
+      expect((await jeff.manifest()).spaces).toEqual([]);
+      // Alex can't reach it any more, but can still tidy it away.
+      await leaveSpace({ priv: alex, spaceId: "Home", key, openSpace });
+      expect((await alex.manifest()).spaces).toEqual([]);
+      for (const a of adapters) await a.close().catch(() => undefined);
     } finally {
       await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
       await pool.end();

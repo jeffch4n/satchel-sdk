@@ -1,7 +1,7 @@
 import { ulid } from "ulid";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel, ValidationError } from "../core/satchel.js";
-import type { MemberRole, SpaceLink } from "../core/types.js";
+import type { Member, MemberRole, SpaceLink } from "../core/types.js";
 import { openTarget, sealTarget, type KeyRing, type StorageTarget } from "./credentials.js";
 import { checkEmpty, followMove, moveStore, postgresLabel, type MoveResult } from "./move.js";
 
@@ -56,6 +56,7 @@ export async function joinSpace(opts: {
   const shared = new Satchel(opts.space.adapter);
   const manifest = await opts.space.adapter.getManifest();
   if (manifest?.space?.kind !== "shared") throw new ValidationError("That isn't a Satchel shared space");
+  if (manifest.space.deletedAt) throw new ValidationError("This space was deleted by its owner");
   if (manifest.movedTo) throw new ValidationError("This space moved to its owner's database. Ask them to invite you again from there.");
   const me = await opts.priv.owner(opts.yourName?.trim() || undefined);
   const existing = manifest.members?.find((m) => m.memberId === me.memberId);
@@ -73,6 +74,8 @@ export async function joinSpace(opts: {
 /**
  * Leave a space: you're removed from its members (when it can be reached)
  * and it's dropped from your Satchel. Nothing in your private context changes.
+ * A space that can't be reached any more (say its owner deleted it) is
+ * still dropped from your Satchel.
  */
 export async function leaveSpace(opts: {
   priv: Satchel;
@@ -81,19 +84,123 @@ export async function leaveSpace(opts: {
   key: KeyRing;
 }): Promise<void> {
   const manifest = await opts.priv.manifest();
-  const link = manifest.spaces?.find((s) => s.id === opts.spaceId || s.name.toLowerCase() === opts.spaceId.toLowerCase());
-  if (!link) throw new ValidationError(`You aren't in a space "${opts.spaceId}"`);
+  const link = findLink(manifest.spaces, opts.spaceId);
   const target = openTarget(link.target, opts.key);
   if (target && opts.openSpace && manifest.owner) {
-    const open = opts.openSpace;
-    const { storage } = await followMove({ adapter: await open(target) }, { key: opts.key, open: async (t) => ({ adapter: await open(t) }) }, manifest.owner.memberId);
-    const shared = new Satchel(storage.adapter);
-    const members = (await shared.manifest()).members ?? [];
-    const me = members.find((m) => m.memberId === manifest.owner!.memberId);
-    if (me?.role === "owner") throw new ValidationError("You own this space: remove the others or delete it instead of leaving");
-    if (me) await shared.removeMember(me.memberId);
+    let shared: Satchel | undefined;
+    try {
+      shared = new Satchel((await reach(opts.openSpace, target, opts.key, manifest.owner.memberId)).adapter);
+      await shared.manifest();
+    } catch {
+      shared = undefined; // gone or unreachable: just drop it from this Satchel
+    }
+    if (shared) {
+      const sm = await shared.manifest();
+      const me = sm.space?.deletedAt ? undefined : sm.members?.find((m) => m.memberId === manifest.owner!.memberId);
+      if (me?.role === "owner") throw new ValidationError("You own this space: delete it instead of leaving");
+      if (me) await shared.removeMember(me.memberId);
+    }
   }
   await opts.priv.unlinkSpace(link.id);
+}
+
+/** How to remove a deleted space's storage. Each is optional; without one, the person is told what's left to do. */
+export interface SpaceRemover {
+  /** Move a Google Sheet to the owner's Drive trash. */
+  trashSheet?(target: Extract<StorageTarget, { kind: "google-sheets" }>): Promise<void>;
+  /** Run SQL on a Postgres space as its owner. */
+  postgres?(url: string, schema: string): { query(sql: string): Promise<unknown>; close?(): Promise<void> };
+}
+
+export interface DeleteResult {
+  name: string;
+  /** What happened to the storage, in a sentence for the person. */
+  storage: string;
+}
+
+/**
+ * The owner deletes a shared space. In order:
+ *   1. Every member and grant is removed and the space is marked deleted, so
+ *      no assistant can use it again, and members' Satchels drop their link
+ *      next time they reach it.
+ *   2. Its storage goes: a Google Sheet to the owner's Drive trash (restorable
+ *      there for 30 days), a Postgres schema and its member logins are
+ *      dropped, a GitHub repo is emptied (the repo itself stays; only the
+ *      owner can delete it on GitHub).
+ *   3. It's removed from the owner's Satchel.
+ * If step 2 fails the space is still deleted; the result says what's left.
+ */
+export async function deleteSpace(opts: {
+  priv: Satchel;
+  key: KeyRing;
+  spaceId: string;
+  openSpace: (target: StorageTarget) => Promise<StorageAdapter>;
+  remove?: SpaceRemover;
+}): Promise<DeleteResult> {
+  const mine = await opts.priv.manifest();
+  const link = findLink(mine.spaces, opts.spaceId);
+  const meId = mine.owner?.memberId;
+  const target = openTarget(link.target, opts.key);
+  if (!target || !meId) throw new ValidationError("This space's access can't be read, so it can't be deleted from here");
+  const { adapter, live } = await reach(opts.openSpace, target, opts.key, meId);
+  const shared = new Satchel(adapter);
+  const sm = await shared.manifest();
+  if (sm.space?.kind !== "shared" || sm.space.id !== link.id) throw new ValidationError("That space can't be found where it used to be");
+  if (sm.space.deletedAt) {
+    await opts.priv.unlinkSpace(link.id);
+    return { name: link.name, storage: "It was already deleted." };
+  }
+  const members = await shared.deleteShared(meId);
+  const storage = await removeStorage(live, adapter, members, opts.remove ?? {}).catch(
+    (err: Error) => `Its ${where(live)} couldn't be removed (${err.message}); remove it yourself.`,
+  );
+  await opts.priv.unlinkSpace(link.id);
+  return { name: link.name, storage };
+}
+
+async function removeStorage(target: StorageTarget, adapter: StorageAdapter, members: Member[], remove: SpaceRemover): Promise<string> {
+  if (target.kind === "google-sheets") {
+    if (!remove.trashSheet) return "Delete its sheet in Google Drive to remove the data.";
+    await remove.trashSheet(target);
+    return "Its sheet is in your Google Drive trash for 30 days, then it's gone.";
+  }
+  if (target.kind === "postgres") {
+    const schema = target.schema ?? "satchel";
+    if (!/^[a-z_][a-z0-9_]*$/.test(schema)) throw new ValidationError(`Invalid schema name: ${schema}`);
+    if (!remove.postgres) return `Drop schema ${schema} in your database to remove the data.`;
+    const db = remove.postgres(target.url, schema);
+    try {
+      for (const m of members) if (m.dbRole) await dropPostgresMember({ schema, role: m.dbRole, query: db.query });
+      await db.query(`DROP SCHEMA "${schema}" CASCADE`);
+    } finally {
+      await db.close?.().catch(() => undefined);
+    }
+    return `Schema ${schema} and the members' database logins are gone.`;
+  }
+  // GitHub: empty the repo but keep the marker, so members' Satchels see it was deleted.
+  const marker = await adapter.getManifest();
+  await adapter.clear?.();
+  if (marker) await adapter.setManifest(marker);
+  return `The repo ${target.owner}/${target.repo} is now empty; delete it on GitHub if you don't need it.`;
+}
+
+const where = (t: StorageTarget) => (t.kind === "google-sheets" ? "sheet" : t.kind === "postgres" ? "database schema" : "repo");
+
+function findLink(spaces: SpaceLink[] | undefined, idOrName: string): SpaceLink {
+  const link = spaces?.find((s) => s.id === idOrName || s.name.toLowerCase() === idOrName.trim().toLowerCase());
+  if (!link) throw new ValidationError(`You aren't in a space "${idOrName}"`);
+  return link;
+}
+
+/** Open a space, following a move; `live` is where it is now. */
+async function reach(
+  open: (target: StorageTarget) => Promise<StorageAdapter>,
+  target: StorageTarget,
+  key: KeyRing,
+  memberId: string,
+): Promise<{ adapter: StorageAdapter; live: StorageTarget }> {
+  const { storage, movedTarget } = await followMove({ adapter: await open(target) }, { key, open: async (t) => ({ adapter: await open(t) }) }, memberId);
+  return { adapter: storage.adapter, live: (movedTarget && openTarget(movedTarget, key)) || target };
 }
 
 /**

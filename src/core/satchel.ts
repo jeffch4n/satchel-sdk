@@ -904,10 +904,30 @@ export class Satchel {
     const manifest = await this.requireShared();
     const member = manifest.members?.find((m) => m.memberId === memberId);
     if (!member) return;
-    if (member.role === "owner") throw new ValidationError("The owner can't be removed; transfer or delete the space");
+    if (member.role === "owner") throw new ValidationError("The owner can't be removed; delete the space instead");
     manifest.members = manifest.members!.filter((m) => m.memberId !== memberId);
     manifest.grants = manifest.grants.filter((g) => memberOf(g.agent) !== memberId);
     await this.storage.setManifest(manifest);
+  }
+
+  /**
+   * Shared space: its owner deletes it. Every member and grant goes, so no
+   * agent can read or write it again, and the manifest keeps a `deletedAt`
+   * marker so members' Satchels drop their link when they next reach it.
+   * Removing the storage itself (the sheet, schema or repo) is the caller's
+   * job. Returns the members as they were, e.g. to drop their database logins.
+   */
+  async deleteShared(byMemberId: string): Promise<Member[]> {
+    const manifest = await this.requireShared();
+    const members = manifest.members ?? [];
+    if (members.find((m) => m.memberId === byMemberId)?.role !== "owner") {
+      throw new ValidationError("Only the space's owner can delete it");
+    }
+    manifest.space = { ...manifest.space!, deletedAt: manifest.space!.deletedAt ?? this.clock() };
+    manifest.members = [];
+    manifest.grants = [];
+    await this.storage.setManifest(manifest);
+    return members;
   }
 
   /** Private space: remember a shared space this user joined. */
