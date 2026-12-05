@@ -1,0 +1,255 @@
+/** Format version written into every manifest and export. */
+export const FORMAT_VERSION = 3;
+
+export type RecordType = "preference" | "memory" | "thread" | "message";
+export const RECORD_TYPES: readonly RecordType[] = ["preference", "memory", "thread", "message"];
+
+/**
+ * How settled a record is. Only a user statement or evidence may make a record
+ * `confirmed`; agents propose `suggested` or `preferred`.
+ */
+export type Status = "suggested" | "preferred" | "confirmed";
+
+/** `private` records are never returned to agents or included in handoffs. */
+export type Sensitivity = "normal" | "private";
+
+export type MemoryKind = "episodic" | "semantic" | "procedural";
+
+export interface Source {
+  /** Which agent (or "user") wrote this. */
+  agent: string;
+  url?: string;
+}
+
+interface BaseRecord {
+  /** ULID: unique and sortable by creation time. */
+  id: string;
+  type: RecordType;
+  title: string;
+  /** Free text. Markdown is fine. */
+  body: string;
+  /** Starts at 1 and increments on every write. */
+  version: number;
+  status: Status;
+  sensitivity: Sensitivity;
+  source: Source;
+  /** When a price or fact was observed, so stale values can be flagged. ISO 8601. */
+  observedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  /**
+   * Id of the record that replaced this one. When set, this record is history:
+   * it stays stored but drops out of current reads. Absent on older records
+   * and on anything still current.
+   */
+  supersededBy?: string;
+  /**
+   * Ids of records this one replaced, oldest first. History only: a record is
+   * current or not based on its own `supersededBy` and `forgottenAt`.
+   */
+  supersedes?: string[];
+  /** When this record was soft-deleted. ISO 8601. Absent means not forgotten. */
+  forgottenAt?: string;
+  /** Who forgot it: an agent name, or "user". */
+  forgottenBy?: string;
+}
+
+export interface PreferenceRecord extends BaseRecord {
+  type: "preference";
+}
+
+export interface MemoryRecord extends BaseRecord {
+  type: "memory";
+  kind: MemoryKind;
+}
+
+/**
+ * An active goal, in three parts. Generalizes the Relay trip card.
+ * `citations` points from a decided item back to the records it rests on,
+ * so the next agent can open the evidence instead of overwriting the conclusion.
+ * Absent on threads written before citations existed.
+ */
+export interface ThreadRecord extends BaseRecord {
+  type: "thread";
+  decided: string[];
+  open: string[];
+  next: string;
+  /** In a shared space: the memberId who owns the next step. */
+  assignee?: string;
+  /** Record ids keyed by the exact decided text. Omitted when nothing is cited. */
+  citations?: Record<string, string[]>;
+}
+
+/**
+ * A note one agent leaves in another agent's inbox. It waits in the user's
+ * own storage until the recipient next calls Satchel, and Satchel wakes the
+ * recipient over A2A if it registered an endpoint. The sender is `source.agent`.
+ *
+ * The text never changes after sending; only `readBy` grows.
+ */
+export interface MessageRecord extends BaseRecord {
+  type: "message";
+  /**
+   * Recipient: an agent name, "user" for the person, or "*" for every agent.
+   * In a shared space also a memberId (all of that member's agents), a full
+   * writer name such as "mem_B/muse", or "all" (everyone in the space).
+   */
+  to: string;
+  /** The message this answers, if any. */
+  replyTo?: string;
+  /** A thread this message is about, if any. */
+  threadId?: string;
+  /** After this the message drops out of inboxes and handoffs. ISO 8601. */
+  expiresAt: string;
+  /** Agents that have marked it read. A set: merged by union, never shrinks. */
+  readBy: string[];
+}
+
+export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | MessageRecord;
+
+/** A record assistants should treat as true now. Old rows with neither field set are current. */
+export const isCurrent = (record: ContextRecord): boolean => !record.supersededBy && !record.forgottenAt;
+
+export type LogAction = "create" | "update" | "delete" | "conflict" | "supersede" | "forget" | "restore";
+
+/** One line of the append-only change log. Never rewritten. */
+export interface LogEvent {
+  at: string;
+  action: LogAction;
+  recordId: string;
+  recordType: RecordType;
+  agent: string;
+  /** Version after the change (for conflict: the version that was current). */
+  version: number;
+  idempotencyKey: string;
+  /** Full record after the change; for conflict, the rejected proposal. */
+  record?: ContextRecord;
+}
+
+export interface AgentGrant {
+  agent: string;
+  /** Record types the agent may read. */
+  read: RecordType[];
+  /** Record types the agent may write. */
+  write: RecordType[];
+  /**
+   * The id of this agent's current key. Keys minted for another id stop
+   * working, so replacing a key retires the old one. Absent on grants made
+   * before keys could be replaced; any key for the agent works then.
+   */
+  tokenId?: string;
+  /**
+   * Name to show for this agent when it isn't one of the built-in assistants,
+   * for example the MCP client's own name. The hosted app sets it; the engine
+   * only stores it.
+   */
+  label?: string;
+  /**
+   * Id of the OAuth refresh token that is valid for this agent right now.
+   * Absent when the agent only uses a pasted key. Replacing or reusing a
+   * refresh token changes it. Lives in the user's manifest; the server keeps
+   * no copy. The hosted app is the only writer.
+   */
+  oauthRefreshId?: string;
+  /**
+   * Where to wake this agent when a message arrives for it (A2A). Optional:
+   * an agent without one checks its inbox on a schedule or when the user
+   * next talks to it.
+   */
+  wake?: WakeEndpoint[];
+}
+
+/**
+ * An A2A endpoint Satchel calls to wake an agent when a message arrives.
+ * Kept in the user's own manifest. Its credentials are sealed with the
+ * server key, so the user's storage never holds them in readable form.
+ */
+export interface WakeEndpoint {
+  id: string;
+  /**
+   * "webhook": an A2A push notification (HTTP POST of a task update).
+   * "a2a": Satchel calls the agent's own A2A server with SendMessage.
+   */
+  mode: "webhook" | "a2a";
+  /** HTTPS only. For "a2a", the agent's JSON-RPC URL or its Agent Card URL. */
+  url: string;
+  /** The A2A version the receiver speaks: "1.0" or "0.3". */
+  protocolVersion: "1.0" | "0.3";
+  /** Sealed token and Authorization header for the receiver (satw1_…). */
+  secret?: string;
+  createdAt: string;
+  /** Consecutive failed deliveries; the endpoint is skipped after too many. */
+  failures?: number;
+  lastError?: string;
+  lastErrorAt?: string;
+}
+
+export type SpaceKind = "private" | "shared";
+export type MemberRole = "owner" | "editor" | "reader";
+
+/** A person in a shared space. No email is stored in the space. */
+export interface Member {
+  /** Stable random id, e.g. mem_01J…. Agents of this member write as `${memberId}/${agent}`. */
+  memberId: string;
+  name: string;
+  role: MemberRole;
+  joinedAt: string;
+  /** Postgres spaces: this member's own database login, so removing them can drop it. Not a secret. */
+  dbRole?: string;
+}
+
+/**
+ * Set on a store whose contents moved to another backend (e.g. a Google
+ * Sheet that moved to Postgres). Old keys still point here, so the server
+ * follows `target` instead of asking every assistant for a new key. Targets
+ * are sealed with the server key: the user's storage never holds a database
+ * password in readable form.
+ */
+export interface MovedTo {
+  /** Backend kind of the new home, e.g. "postgres". */
+  kind: string;
+  at: string;
+  /** Sealed storage access for the new home (the owner's, in a shared space). */
+  target: string;
+  /** Shared spaces: each member's own sealed access, by memberId. */
+  members?: Record<string, string>;
+  /** Where it went, for showing the user; never a password. */
+  label?: string;
+}
+
+/**
+ * A shared space this user belongs to, kept in their PRIVATE manifest so
+ * joining a space never needs a new connector. `target` is this member's own
+ * storage access for that space, sealed with the server key.
+ */
+export interface SpaceLink {
+  id: string;
+  name: string;
+  target: string;
+  joinedAt: string;
+}
+
+export interface Manifest {
+  format: "satchel";
+  formatVersion: number;
+  /** Monotonic version for optimistic locking on manifest updates. */
+  manifestVersion?: number;
+  createdAt: string;
+  grants: AgentGrant[];
+  /** Absent in older manifests, which read as a private space. */
+  space?: { id: string; name: string; kind: SpaceKind };
+  /** Private space: who this Satchel belongs to. */
+  owner?: { memberId: string; name: string };
+  /** Shared space: its members. */
+  members?: Member[];
+  /** Private space: the shared spaces this user has joined. */
+  spaces?: SpaceLink[];
+  /**
+   * While a move to another backend copies this store: writes are refused
+   * until then (ISO 8601), so nothing is lost. Expires on its own if the
+   * move dies.
+   */
+  lockedUntil?: string;
+  /** This store moved; its contents live at the new home. */
+  movedTo?: MovedTo;
+}

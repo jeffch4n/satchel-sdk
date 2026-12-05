@@ -1,0 +1,15 @@
+{
+  "name": "satchel-self-host",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit -p ."
+  },
+  "dependencies": {
+    "@jeffch4n/satchel-sdk": "github:jeffch4n/satchel-sdk#v0.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
+  }
+}

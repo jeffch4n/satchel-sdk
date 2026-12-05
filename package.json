@@ -1,0 +1,44 @@
+{
+  "name": "@jeffch4n/satchel-sdk",
+  "version": "0.1.0",
+  "description": "Satchel SDK: user-owned context (preferences, memories, threads, messages) that syncs across always-on agents, with Google Sheets and Postgres storage, an MCP server and A2A",
+  "license": "Apache-2.0",
+  "repository": { "type": "git", "url": "git+https://github.com/jeffch4n/satchel-sdk.git" },
+  "homepage": "https://github.com/jeffch4n/satchel-sdk#readme",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./testing": { "types": "./dist/testing/conformance.d.ts", "default": "./dist/testing/conformance.js" },
+    "./package.json": "./package.json"
+  },
+  "files": ["dist", "src", "LICENSE", "README.md"],
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@googleapis/sheets": "^18.1.3",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "pg": "^8.23.1",
+    "ulid": "^3.0.2",
+    "zod": "^4.6.7"
+  },
+  "peerDependencies": {
+    "vitest": ">=3"
+  },
+  "peerDependenciesMeta": {
+    "vitest": { "optional": true }
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

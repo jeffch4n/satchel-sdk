@@ -1,0 +1,7 @@
+{
+  "buildCommand": "npm run typecheck",
+  "rewrites": [
+    { "source": "/.well-known/agent-card.json", "destination": "/api/a2a/card" },
+    { "source": "/.well-known/agent.json", "destination": "/api/a2a/card" }
+  ]
+}
