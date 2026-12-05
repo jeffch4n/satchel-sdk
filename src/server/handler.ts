@@ -285,6 +285,11 @@ async function sharedSpaces(
           const { storage, manifest: space, movedTarget } = await followMove(first, { key: deps.key, open: deps.openStorage }, memberId);
           if (storage !== first) opened.push(storage);
           if (space?.space?.id !== link.id) throw new Error("This space was moved or deleted");
+          if (space.space.deletedAt) {
+            // Its owner deleted it: drop it from this member's Satchel too.
+            await priv.unlinkSpace(link.id).catch(() => undefined);
+            throw new Error("This space was deleted by its owner");
+          }
           // The space moved since this member last used it: keep their own link pointing at the new home.
           if (movedTarget) await priv.linkSpace({ ...link, target: movedTarget }).catch(() => undefined);
           return new Satchel(storage.adapter, { ceiling });

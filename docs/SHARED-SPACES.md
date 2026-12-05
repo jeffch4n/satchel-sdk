@@ -12,6 +12,7 @@
 | Google Sheets: create a space and invite by email (`/api/connect/space`), join through the Google Picker (`/api/connect/join`) | Built; needs the Drive API enabled and `GOOGLE_API_KEY` / `GOOGLE_APP_ID` |
 | Postgres: create, invite with a login per member, join, remove (`scripts/space.ts`) | Built |
 | Leave a space, remove a member | Built in `scripts/space.ts`. For a Sheets space, removing someone's Drive sharing is still a manual step in Google Drive |
+| Delete a space (owner only) | Built: Your Satchel page and `scripts/space.ts delete`. Members and grants are removed and the manifest is marked `space.deletedAt`; members' links drop on their next visit. Storage: Sheet to Drive trash, Postgres schema and member logins dropped, GitHub repo emptied |
 | Setup app screens (activity, per-space permissions grid, undo) | Not built; the app doesn't exist yet |
 | Append operations on threads (`addOpen`, `addDecided`), Sheets read-back check, hand-edit hashes | Not built |
 | Owner transfer | Not built |
