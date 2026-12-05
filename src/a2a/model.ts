@@ -11,7 +11,7 @@ export type A2AVersion = "1.0" | "0.3";
 export const A2A_VERSIONS: readonly A2AVersion[] = ["1.0", "0.3"];
 
 /** Extension URI for Satchel's own fields in A2A `metadata`. */
-export const SATCHEL_EXTENSION = "https://github.com/jeffch4n/satchel/blob/main/docs/A2A.md";
+export const SATCHEL_EXTENSION = "https://github.com/jeffch4n/satchel-sdk/blob/main/docs/A2A.md";
 
 export type TaskState = "submitted" | "working" | "completed" | "canceled" | "failed" | "rejected" | "input-required" | "auth-required";
 
