@@ -4,6 +4,7 @@ import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter } from "../adapters/postgres.js";
+import { PrivateNetworkError } from "../core/network.js";
 import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import {
@@ -56,6 +57,46 @@ export interface HandlerDeps {
   resolve?: (host: string) => Promise<string[]>;
 }
 
+/**
+ * A hosted server opens databases from URLs its users paste, so by default it
+ * refuses private and local addresses. Self-hosters whose database sits on a
+ * private network set SATCHEL_ALLOW_PRIVATE_DATABASES=1.
+ */
+export function allowPrivateDatabases(env: Record<string, string | undefined> = process.env): boolean {
+  return env.SATCHEL_ALLOW_PRIVATE_DATABASES === "1" || env.SATCHEL_ALLOW_PRIVATE_DATABASES === "true";
+}
+
+export type StorageErrorCategory = "storage_auth" | "storage_unreachable" | "storage_not_found" | "storage_private_address";
+
+/**
+ * Turn a storage failure into a reason an agent can pass on to the person,
+ * without secrets. Unknown errors return null and stay generic.
+ */
+export function describeStorageError(err: unknown): { category: StorageErrorCategory; message: string } | null {
+  if (err instanceof PrivateNetworkError) {
+    return { category: "storage_private_address", message: "Satchel can't reach this database: it is on a private or local address. Use the database's public connection string." };
+  }
+  const e = err as { message?: string; code?: string | number; status?: number; response?: { status?: number; data?: { error?: string } } };
+  const text = String(e?.message ?? "");
+  const status = e?.response?.status ?? e?.status;
+  if (e?.response?.data?.error === "invalid_grant" || /invalid_grant/.test(text)) {
+    return { category: "storage_auth", message: "Satchel's Google sign-in for this person expired or was removed. Ask them to open Satchel and sign in with Google again." };
+  }
+  if (e?.code === "28P01" || e?.code === "28000" || /password authentication failed/i.test(text)) {
+    return { category: "storage_auth", message: "The database refused Satchel's login. The password may have changed; the person should reconnect Satchel with the new connection string." };
+  }
+  if (/^GitHub .* failed \((401|403)\)/.test(text)) {
+    return { category: "storage_auth", message: "GitHub refused Satchel's token. It may have expired or been revoked; the person should reconnect Satchel with a new token." };
+  }
+  if (["ENOTFOUND", "ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ECONNRESET"].includes(String(e?.code)) || /timeout expired|Connection terminated/i.test(text)) {
+    return { category: "storage_unreachable", message: "Satchel couldn't reach this person's storage. The database may be paused or down; try again later." };
+  }
+  if (status === 404 && /sheets|spreadsheet|drive/i.test(text + JSON.stringify(e?.response?.data ?? ""))) {
+    return { category: "storage_not_found", message: "Satchel's Google Sheet is gone or no longer shared. The person should open Satchel and sign in again to make a new one." };
+  }
+  return null;
+}
+
 /** Default deps from environment variables, for deployment. */
 export function depsFromEnv(env: Record<string, string | undefined> = process.env): HandlerDeps {
   return {
@@ -63,7 +104,7 @@ export function depsFromEnv(env: Record<string, string | undefined> = process.en
     baseUrl: (env.SATCHEL_URL ?? "").replace(/\/$/, "") || undefined,
     openStorage: async (target) => {
       if (target.kind === "postgres") {
-        const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema });
+        const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema, publicOnly: !allowPrivateDatabases(env) });
         return { adapter, close: () => adapter.close() };
       }
       if (target.kind === "github") {
@@ -244,7 +285,11 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     if (err instanceof StorageBusyError) return busy(err);
     const msg = redactSecrets((err as Error)?.message ?? "Internal server error");
     console.error("[satchel/mcp]", msg);
-    return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "Internal error" } }), {
+    const known = describeStorageError(err);
+    const error = known
+      ? { code: -32603, message: known.message, data: { category: known.category } }
+      : { code: -32603, message: "Internal error. Satchel couldn't finish this request; try again in a minute." };
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error }), {
       status: 500,
       headers: { "content-type": "application/json" },
     });

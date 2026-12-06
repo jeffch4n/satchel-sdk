@@ -1,4 +1,5 @@
-import { BlockList, isIP } from "node:net";
+import { isIP } from "node:net";
+import { isPrivateAddress } from "../core/network.js";
 import { lookup } from "node:dns/promises";
 import https from "node:https";
 import { monotonicFactory } from "ulid";
@@ -6,6 +7,8 @@ import { addressedTo, ALL_AGENTS, memberOf, USER, ValidationError, type Satchel 
 import type { MessageRecord, WakeEndpoint } from "../core/types.js";
 import { openJson, sealJson } from "../server/credentials.js";
 import { A2A_VERSIONS, stateName, toA2AMessage, toA2ATask, type A2AVersion } from "./model.js";
+
+export { isPrivateAddress };
 
 const ulid = monotonicFactory();
 
@@ -52,44 +55,6 @@ export interface WakeReport {
 }
 
 const defaultResolve = async (host: string) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
-
-// Networks a wake-up must never reach (A2A §13.2: guard against SSRF).
-const blocked = new BlockList();
-for (const [net, bits] of [
-  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
-  ["192.0.0.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["224.0.0.0", 4], ["240.0.0.0", 4],
-] as const) blocked.addSubnet(net, bits, "ipv4");
-for (const [net, bits] of [
-  ["::", 128],
-  ["::1", 128],
-  ["100::", 64],
-  ["2002::", 16],
-  ["fc00::", 7],
-  ["fe80::", 10],
-  ["ff00::", 8],
-  ["64:ff9b::", 96],
-  ["::ffff:0:0:0", 96],
-] as const) {
-  blocked.addSubnet(net, bits, "ipv6");
-}
-
-export function isPrivateAddress(address: string): boolean {
-  const v = isIP(address);
-  if (v === 4) return blocked.check(address, "ipv4");
-  if (v === 6) {
-    const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
-    if (dotted) return blocked.check(dotted[1], "ipv4");
-    const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
-    if (hexMapped) {
-      const hi = parseInt(hexMapped[1], 16);
-      const lo = parseInt(hexMapped[2], 16);
-      const ipv4 = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
-      return blocked.check(ipv4, "ipv4");
-    }
-    return blocked.check(address, "ipv6");
-  }
-  return true;
-}
 
 /** Read at most MAX_WAKE_RESPONSE_BYTES of JSON from a remote wake/card response. */
 async function readLimitedJson(res: Response): Promise<unknown> {

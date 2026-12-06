@@ -9,6 +9,7 @@ import {
   type SearchOptions,
   type StorageAdapter,
 } from "../core/adapter.js";
+import { publicOnlyStream } from "../core/network.js";
 import { keywordSearch } from "../core/recall.js";
 import type { ContextRecord, LogEvent, Manifest, RecordType } from "../core/types.js";
 
@@ -17,6 +18,12 @@ export interface PostgresOptions {
   connection: string | pg.Pool;
   /** Schema to keep Satchel's tables in. Default "satchel". */
   schema?: string;
+  /**
+   * Refuse to connect to private, local or metadata addresses. Turn this on
+   * when the connection string comes from someone else, as on a hosted
+   * server. Only applies when `connection` is a string.
+   */
+  publicOnly?: boolean;
 }
 
 const UNIQUE_VIOLATION = "23505";
@@ -57,6 +64,7 @@ export class PostgresAdapter implements StorageAdapter {
             max: 2,
             connectionTimeoutMillis: 5_000,
             idleTimeoutMillis: 10_000,
+            ...(options.publicOnly ? { stream: publicOnlyStream() } : {}),
           })
         : options.connection;
   }

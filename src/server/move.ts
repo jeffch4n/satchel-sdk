@@ -1,5 +1,6 @@
 import { VersionConflictError, type StorageAdapter } from "../core/adapter.js";
 import { exportFiles, importFiles } from "../core/files.js";
+import { isPrivateHostname } from "../core/network.js";
 import { SYSTEM, ValidationError } from "../core/satchel.js";
 import type { LogEvent, Manifest, MovedTo } from "../core/types.js";
 import { StorageBusyError } from "../adapters/sheets.js";
@@ -237,7 +238,7 @@ export function postgresLabel(url: string, schema?: string): string {
 }
 
 /** Validate a pasted connection URL. Returns it trimmed. */
-export function checkPostgresUrl(raw: string): string {
+export function checkPostgresUrl(raw: string, options: { publicOnly?: boolean } = {}): string {
   const url = raw.trim();
   let parsed: URL;
   try {
@@ -250,6 +251,12 @@ export function checkPostgresUrl(raw: string): string {
   }
   if (url.includes("[YOUR-PASSWORD]") || url.includes("[password]")) {
     throw new ValidationError("Put your database password into the URL in place of [YOUR-PASSWORD].");
+  }
+  if (options.publicOnly) {
+    const hostParam = parsed.searchParams.get("host") ?? parsed.searchParams.get("hostaddr");
+    if (isPrivateHostname(parsed.hostname) || (hostParam !== null && (hostParam.startsWith("/") || isPrivateHostname(hostParam)))) {
+      throw new ValidationError("Use your database's public address. Satchel can't connect to local or private network addresses.");
+    }
   }
   return url;
 }
