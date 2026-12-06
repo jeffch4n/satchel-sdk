@@ -16,7 +16,7 @@ Any host that runs Web-standard `Request`/`Response` handlers works too: call `h
 
 ## 2. Storage
 
-**Postgres (Supabase, Neon, or your own).** Nothing else to set up: tables are created on first use. Mint a connector per agent, from a clone of this SDK:
+**Postgres (Supabase, Neon, or your own).** Nothing else to set up: tables are created on first use. The server refuses databases on private or local addresses (`localhost`, `10.x`, `192.168.x`, Unix sockets), because on a shared server those URLs come from other people. If your database is on a private network, set `SATCHEL_ALLOW_PRIVATE_DATABASES=1`. Mint a connector per agent, from a clone of this SDK:
 
 ```sh
 SATCHEL_SECRET=... npx tsx scripts/mint.ts muse postgres "postgres://user:password@host/db"

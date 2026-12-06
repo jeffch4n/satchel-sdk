@@ -7,6 +7,7 @@ export * from "./core/handoff.js";
 export * from "./core/capture.js";
 export * from "./core/profile.js";
 export * from "./core/recall.js";
+export { isPrivateHostname, PrivateNetworkError, publicOnlyStream } from "./core/network.js";
 export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export { lazyHandler } from "./server/lazy.js";
