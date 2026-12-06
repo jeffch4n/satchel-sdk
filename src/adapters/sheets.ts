@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
 import { sheets as googleSheets, type sheets_v4 } from "@googleapis/sheets";
 import {
+  ChangeFeedUnavailableError,
   StoreNotEmptyError,
+  type ChangeFeed,
   VersionConflictError,
   type LogFilter,
   type PutResult,
@@ -42,6 +44,10 @@ export interface SheetsClient {
   addTabs(tabs: { name: string; headers: string[] }[]): Promise<void>;
   /** Apply every change in one request, all or nothing. Deletes in one tab must come highest index first. */
   write(changes: RowWrite[]): Promise<void>;
+  /** Optional: a Google Drive files.watch channel on this spreadsheet. */
+  watch?(opts: { id: string; address: string; token: string; expiresAt: Date }): Promise<{ resourceId?: string; expiresAt?: string }>;
+  /** Optional: stop a channel made by watch. */
+  stopWatch?(id: string, resourceId: string): Promise<void>;
 }
 
 /** One tab per record type, plus the manifest and the change log. */
@@ -68,7 +74,8 @@ export const HEADERS: Record<keyof typeof TABS, string[]> = {
   preference: [...COMMON, "row_hash", ...LIFE],
   memory: [...COMMON, "kind", "row_hash", ...LIFE],
   thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash", ...LIFE],
-  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash", ...LIFE],
+  // woken_at is machine state, after the history columns, and not in the row hash.
+  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash", ...LIFE, "woken_at"],
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
 };
 
@@ -133,6 +140,7 @@ function recordToRow(r: ContextRecord): string[] {
   if (r.type === "message") row.push(r.to, r.replyTo ?? "", r.threadId ?? "", r.expiresAt, joinLines(r.readBy));
   row.push(rowHash(r));
   row.push(r.supersededBy ?? "", r.forgottenAt ?? "", r.forgottenBy ?? "", joinLines(r.supersedes ?? []));
+  if (r.type === "message") row.push(r.wokenAt ?? "");
   return row;
 }
 
@@ -184,10 +192,12 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
     }
     case "message": {
       const m = { ...base, type, to: cell(11), expiresAt: cell(14), readBy: splitLines(cell(15)) };
+      const woken = cell(HASH_COL.message + 1 + LIFE.length);
       return applyLife(type, row, {
         ...m,
         ...(cell(12) ? { replyTo: cell(12) } : {}),
         ...(cell(13) ? { threadId: cell(13) } : {}),
+        ...(woken ? { wokenAt: woken } : {}),
       });
     }
   }
@@ -252,6 +262,19 @@ export class SheetsAdapter implements StorageAdapter {
     private readonly client: SheetsClient,
     private readonly opts: SheetsAdapterOptions = {},
   ) {}
+
+  /** Drive tells Satchel when the spreadsheet changes, if the client can watch it. */
+  get changeFeed(): ChangeFeed | undefined {
+    const client = this.client;
+    if (!client.watch || !client.stopWatch) return undefined;
+    return {
+      kind: "drive",
+      start: (opts) => client.watch!(opts),
+      stop: async (w) => {
+        if (w.resourceId) await client.stopWatch!(w.id, w.resourceId);
+      },
+    };
+  }
 
   async init(): Promise<void> {
     this.begin();
@@ -610,11 +633,53 @@ export class GoogleSheetsClient implements SheetsClient {
   private sheetIds = new Map<string, number>();
 
   constructor(
-    auth: sheets_v4.Options["auth"],
+    private readonly auth: sheets_v4.Options["auth"],
     private readonly spreadsheetId: string,
     private readonly retry: RetryOptions = {},
   ) {
     this.api = googleSheets({ version: "v4", auth });
+  }
+
+  /** A Drive call with the same Google sign-in the Sheets calls use. */
+  private async drive<T>(path: string, data: unknown): Promise<T> {
+    const client = this.auth as { request?: (o: { url: string; method: string; data: unknown }) => Promise<{ data: T }> };
+    if (typeof client?.request !== "function") throw new ChangeFeedUnavailableError("This Google sign-in can't call Drive");
+    const res = await withRetry(() => client.request!({ url: `https://www.googleapis.com/drive/v3/${path}`, method: "POST", data }), {
+      retryServerErrors: true,
+      ...this.retry,
+    });
+    return res.data;
+  }
+
+  /**
+   * Ask Drive to POST to `address` when this spreadsheet changes (files.watch).
+   * Drive ends a file channel after a day at most; Satchel renews it.
+   */
+  async watch(opts: { id: string; address: string; token: string; expiresAt: Date }): Promise<{ resourceId?: string; expiresAt?: string }> {
+    let res: { resourceId?: string; expiration?: string };
+    try {
+      res = await this.drive(`files/${encodeURIComponent(this.spreadsheetId)}/watch?supportsAllDrives=true`, {
+        id: opts.id,
+        type: "web_hook",
+        address: opts.address,
+        token: opts.token,
+        expiration: String(opts.expiresAt.getTime()),
+      });
+    } catch (err) {
+      // Drive API off in the Google Cloud project, or the sign-in lacks access to this file.
+      if (statusOf(err) === 403) throw new ChangeFeedUnavailableError(`Google Drive refused the change notification: ${(err as Error).message}`.slice(0, 300));
+      throw err;
+    }
+    const expiration = Number(res.expiration);
+    return { resourceId: res.resourceId, expiresAt: Number.isFinite(expiration) && expiration > 0 ? new Date(expiration).toISOString() : opts.expiresAt.toISOString() };
+  }
+
+  async stopWatch(id: string, resourceId: string): Promise<void> {
+    try {
+      await this.drive("channels/stop", { id, resourceId });
+    } catch (err) {
+      if (statusOf(err) !== 404) throw err; // already gone
+    }
   }
 
   /** Create the user's Satchel spreadsheet with all tabs and headers. Returns its id. */
@@ -757,6 +822,17 @@ export class GoogleSheetsClient implements SheetsClient {
 export class FakeSheetsClient implements SheetsClient {
   readonly data = new Map<string, string[][]>();
   readonly calls = { read: 0, write: 0, addTabs: 0 };
+  /** Live Drive channels, by id. */
+  readonly channels = new Map<string, { address: string; token: string; expiresAt: string; resourceId: string }>();
+
+  async watch(opts: { id: string; address: string; token: string; expiresAt: Date }) {
+    const channel = { address: opts.address, token: opts.token, expiresAt: opts.expiresAt.toISOString(), resourceId: "res-fake" };
+    this.channels.set(opts.id, channel);
+    return { resourceId: channel.resourceId, expiresAt: channel.expiresAt };
+  }
+  async stopWatch(id: string): Promise<void> {
+    this.channels.delete(id);
+  }
 
   async read(tabs: string[]): Promise<Map<string, string[][]>> {
     this.calls.read++;

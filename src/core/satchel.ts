@@ -630,7 +630,15 @@ export class Satchel {
    */
   async sendMessage(
     input: MessageInput,
-    opts: { agent: string; idempotencyKey?: string },
+    opts: {
+      agent: string;
+      idempotencyKey?: string;
+      /**
+       * The caller wakes the recipients itself right after this (as the MCP
+       * and A2A servers do), so the store's change notification needn't.
+       */
+      wakesRecipients?: boolean;
+    },
   ): Promise<{ status: "written" | "replayed"; record: MessageRecord }> {
     await this.checkWrite(opts.agent, "message");
     const body = input.body?.trim() ?? "";
@@ -682,6 +690,7 @@ export class Satchel {
     };
     if (input.replyTo) record.replyTo = input.replyTo;
     if (input.threadId) record.threadId = input.threadId;
+    if (opts.wakesRecipients) record.wokenAt = at;
 
     const idempotencyKey = opts.idempotencyKey ?? ulid();
     const { record: stored, replayed } = await this.storage.put(record, 0, {

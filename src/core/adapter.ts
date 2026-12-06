@@ -1,4 +1,4 @@
-import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType, Sensitivity } from "./types.js";
+import type { ContextRecord, LogAction, LogEvent, Manifest, RecordType, Sensitivity, StorageWatch } from "./types.js";
 
 /** Optional filter pushdown for `readLog()`. */
 export interface LogFilter {
@@ -111,6 +111,13 @@ export interface StorageAdapter {
   importAll(records: ContextRecord[], log: LogEvent[]): Promise<void>;
 
   /**
+   * Optional: the backend can tell Satchel itself when the store changes
+   * (a Google Drive channel, a Postgres trigger). Lets a message written
+   * straight into storage still wake its recipients. See server/watch.ts.
+   */
+  readonly changeFeed?: ChangeFeed;
+
+  /**
    * Optional: remove everything (manifest, records, log). Only used to undo
    * a move that failed partway, on a store the move found empty.
    */
@@ -135,5 +142,24 @@ export class StoreNotEmptyError extends Error {
   constructor(kind: string) {
     super(`The ${kind} store already has records; import needs an empty store`);
     this.name = "StoreNotEmptyError";
+  }
+}
+
+/**
+ * A backend's own change notification. `start` asks the backend to POST to
+ * `address` with `token` when the store changes; calling it again replaces
+ * the old one where the backend allows only one (Postgres).
+ */
+export interface ChangeFeed {
+  readonly kind: StorageWatch["kind"];
+  start(opts: { id: string; address: string; token: string; expiresAt: Date }): Promise<{ resourceId?: string; expiresAt?: string }>;
+  stop(watch: Pick<StorageWatch, "id" | "resourceId">): Promise<void>;
+}
+
+/** This store can't send change notifications (say pg_net isn't installed). Not retried on every request. */
+export class ChangeFeedUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ChangeFeedUnavailableError";
   }
 }

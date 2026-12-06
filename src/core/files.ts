@@ -36,7 +36,7 @@ const KEY_ORDER = [
   "id", "type", "title", "version", "status", "sensitivity", "source",
   "observedAt", "createdAt", "updatedAt", "supersededBy", "supersedes", "forgottenAt", "forgottenBy",
   "kind", "decided", "open", "next", "assignee", "citations",
-  "to", "replyTo", "threadId", "expiresAt", "readBy",
+  "to", "replyTo", "threadId", "expiresAt", "readBy", "wokenAt",
 ];
 
 /** JSON with keys sorted at every level, so the same data always exports to the same bytes. */

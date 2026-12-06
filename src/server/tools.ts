@@ -468,7 +468,7 @@ export function buildMcpServer(
       try {
         const h = pick(space);
         const s = await h.open();
-        const result = await s.sendMessage(input, { agent: h.agent, idempotencyKey });
+        const result = await s.sendMessage(input, { agent: h.agent, idempotencyKey, wakesRecipients: !!opts.wake });
         const message = tag(h)(result.record);
         if (result.status !== "written" || !opts.wake) return json({ status: result.status, message });
         // Wake-ups use the endpoints registered in this space's own manifest.

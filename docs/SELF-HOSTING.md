@@ -10,6 +10,7 @@ You can run your own Satchel server instead of the hosted one. Your agents then 
    - `SATCHEL_SECRET` (mark it **Sensitive**): a random passphrase of at least 32 characters, or 32 bytes in base64. If it leaks, replace it: every connector stops working and you mint new ones.
    - `SATCHEL_URL`: the deployment's production URL.
    - For Google Sheets only: `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` (step 2).
+   - Optional: `SATCHEL_STORAGE_WATCH=0` turns off storage change notifications (see [A2A.md](A2A.md#messages-written-straight-into-storage)).
 4. Deploy. The MCP endpoint is `<SATCHEL_URL>/api/mcp`, and the A2A Agent Card is at `<SATCHEL_URL>/.well-known/agent-card.json`.
 
 Any host that runs Web-standard `Request`/`Response` handlers works too: call `handleMcpRequest(req, depsFromEnv())`.
@@ -24,7 +25,7 @@ SATCHEL_SECRET=... npx tsx scripts/mint.ts muse postgres "postgres://user:passwo
 
 **Google Sheets.** Create a Google OAuth client:
 
-1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API**.
+1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API**, and the **Google Drive API** if you want messages written straight into the sheet to wake agents.
 2. **Google Auth Platform:** set up branding, choose **External**, add yourself as a test user, and add the scope `.../auth/drive.file`. Satchel then sees only the files it creates.
 3. **Clients → Create client → Web application.** Add the redirect URI `http://127.0.0.1:8765/callback`.
 4. Put the client ID and secret in `.env` (see `.env.example`) and in your server's environment.
