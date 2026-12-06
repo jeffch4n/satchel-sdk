@@ -58,7 +58,7 @@ await migrate(satchel.storage, new PostgresAdapter({ connection: process.env.DAT
 | `src/core/capture.ts`, `recall.ts`, `profile.ts`, `handoff.ts` | Capturing facts as suggestions, recall and search, the standing profile, and the handoff |
 | `src/core/files.ts` | The portable file export (Markdown + front matter, JSONL log) and `migrate()` |
 | `src/adapters/` | Google Sheets, Postgres, GitHub and in-memory backends |
-| `src/server/` | The MCP server: tools, request handler, sealed credentials, shared spaces, moving a Satchel from Sheets to Postgres |
+| `src/server/` | The MCP server: tools, request handler, sealed credentials, shared spaces, moving a Satchel from Sheets to Postgres, storage change notifications (`watch.ts`) |
 | `src/a2a/` | A2A: Agent Card, JSON-RPC endpoint, and wake-ups |
 | `src/testing/conformance.ts` | The suite any adapter must pass |
 | `examples/vercel/` | A ready-to-deploy self-hosted server |

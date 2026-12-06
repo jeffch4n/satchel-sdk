@@ -88,9 +88,28 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 
 **Shared spaces.** Each space keeps its own endpoints, in that space's manifest, under the agent's name there (`memberId/agent`). A message in a shared space wakes only endpoints registered in that space, so one person's endpoints never land in another person's storage by accident. Pass `space` to `satchel_wake_setup`, or `"*"` to add or remove an endpoint in every space at once. The sender's delivery note names recipients by member ("Alex's muse").
 
+### Messages written straight into storage
+
+Satchel wakes recipients the moment it saves a message. A message that reaches the user's storage some other way, such as from a script using this SDK, another app writing to the same Postgres database, or another person's self-hosted server in a shared space, used to wait for the recipient's next check. Now the storage itself tells Satchel:
+
+- **Google Sheets:** a Google Drive change notification (`files.watch`) on the Satchel sheet, and on each shared-space sheet.
+- **Postgres:** a trigger in the user's own database that calls Satchel through [pg_net](https://github.com/supabase/pg_net) after a message row is inserted. pg_net is built into Supabase (turn it on under Database > Extensions). Without it, Satchel notes why in the manifest and tries again a day later; nothing else changes.
+
+Satchel turns this on by itself while at least one agent in that Satchel or space has a wake-up endpoint, and turns it off when none is left. When a notification arrives, Satchel wakes the recipients of messages from the last 24 hours that no Satchel server has woken yet, at most 10 at a time.
+
+**Nothing is woken twice.** A server that saves and wakes a message sets its `wokenAt`. The Postgres trigger skips those rows, and a Drive notification skips those messages. A message woken from a notification gets `wokenAt` under a version check and a fixed idempotency key first, so two notifications racing wake it once. In a sheet, `wokenAt` is the `woken_at` column at the end of the Messages tab.
+
+**The server stays stateless.** The notification URL, `/api/hooks/sath1_…`, carries the store's access sealed with the server key. The channel id, its expiry and Drive's resource id live in the store's own manifest (`watch`). Each notification is checked: the channel id must match the sealed one, Drive's `X-Goog-Channel-Token` (or the trigger's `X-Satchel-Hook-Token`) must be an HMAC of that id under the server key, and the id must still be the manifest's current one. Anything else is refused or ignored.
+
+**Renewal.** Google ends a file channel after a day at most. Satchel renews a channel with less than 12 hours left whenever an agent calls it (MCP or A2A) or a notification arrives, and replaces the Postgres trigger every 30 days so it follows key rotation. There is deliberately no cron job: it would need a list of every user, which the server doesn't keep. So if a Satchel sees no agent call and no change for over a day, its channel lapses and the next agent call starts a new one. Messages are never lost, only woken on the next check instead of at once.
+
+**Quota.** Drive also fires for Satchel's own writes. Each notification costs one Sheets read, so a sheet with wake-ups on uses roughly one extra read per write, within the 60 reads a minute Google allows each user.
+
+Set `SATCHEL_URL` to the public `https` address; notifications are off without one, and `SATCHEL_STORAGE_WATCH=0` turns them off entirely. The Google Cloud project needs the Drive API turned on.
+
 ### Delivery and safety
 
-- **At least once, before the request returns.** Satchel tries each endpoint with a 10-second timeout and one retry on network errors, 5xx or 429, then answers. A serverless function can be frozen after it responds, so nothing runs in the background. Receivers should be idempotent: the task and message ids are stable.
+- **At least once, before the request returns.** Satchel tries each endpoint with a 5-second timeout and one retry on network errors, 5xx or 429, then answers. A serverless function can be frozen after it responds, so nothing runs in the background. Receivers should be idempotent: the task and message ids are stable.
 - **Failures are recorded** on the endpoint in the user's manifest (`failures`, `lastError`). After 10 in a row it's skipped until the agent registers it again. The message itself is always saved, so the agent still gets it on its next check.
 - **No private networks (SSRF).** Only `https` URLs are accepted, without credentials in the URL. Satchel refuses localhost, `.local` and `.internal` names, and any address in a private, loopback, link-local, carrier-grade NAT, multicast or reserved range, including cloud metadata. It checks again at every delivery, in case DNS changed. Redirects are not followed.
 - **Credentials are sealed.** The token and `authentication` are encrypted with the server key (`SATCHEL_SECRET`, AES-256-GCM, prefix `satw1_`) before they're written to the user's manifest. They're never shown again, in the sheet or in any response. If the server key changes, agents register again.
@@ -102,6 +121,7 @@ The standing profile and `satchel_recall` are MCP tools, and the same profile is
 
 ## What isn't built yet
 
+- GitHub storage has no change notification.
 - Waking the person: messages to `"user"` wait for the Satchel app. Phone notifications come with the app.
 - The A2A endpoint (`/api/a2a`) reads and writes the user's private Satchel only. Shared spaces are reached through MCP.
 - Agent Card signing, the HTTP+JSON and gRPC bindings, and streaming.

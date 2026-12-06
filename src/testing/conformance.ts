@@ -322,6 +322,12 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       expect((await s.sendMessage({ to: "dots", body: "Jeff picked Hotel A. Please book it." }, { agent: "muse", idempotencyKey: "m1" })).status).toBe("replayed");
       const all = await s.sendMessage({ to: "*", body: "Trip dates moved to Apr 4", expiresInDays: 2 }, { agent: "muse" });
 
+      // A server that wakes recipients itself marks the message, and the mark is stored.
+      const woken = await s.sendMessage({ to: "grok", body: "Woken on send" }, { agent: "muse", wakesRecipients: true });
+      expect((await s.storage.get(woken.record.id)) as { wokenAt?: string }).toMatchObject({ wokenAt: woken.record.createdAt });
+      expect(((await s.storage.get(note.record.id)) as { wokenAt?: string }).wokenAt).toBeUndefined();
+      await s.markRead("grok", [woken.record.id]);
+
       // Only the addressee (and the sender) can see a direct message.
       expect((await s.inbox("dots")).map((m) => m.id)).toEqual([note.record.id, all.record.id]);
       expect((await s.inbox("grok")).map((m) => m.id)).toEqual([all.record.id]);

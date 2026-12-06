@@ -1,6 +1,8 @@
 import pg from "pg";
 import {
+  ChangeFeedUnavailableError,
   StoreNotEmptyError,
+  type ChangeFeed,
   VersionConflictError,
   type LogFilter,
   type PutResult,
@@ -71,6 +73,67 @@ export class PostgresAdapter implements StorageAdapter {
 
   async close(): Promise<void> {
     if (this.ownsPool) await this.pool.end();
+  }
+
+  /**
+   * A trigger in the user's own database that POSTs to Satchel through
+   * pg_net (built into Supabase) when a message is inserted without
+   * `wokenAt`, that is, written by something other than a Satchel server.
+   * pg_net sends after the insert commits, so writes don't wait on it.
+   */
+  readonly changeFeed: ChangeFeed = {
+    kind: "postgres",
+    start: async ({ id, address, token }) => {
+      if (!/^https:\/\/[A-Za-z0-9._~:/%-]+$/.test(address)) throw new Error("Change notification address must be a plain https URL");
+      if (!/^[A-Za-z0-9_-]+$/.test(token) || !/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Bad change notification id or token");
+      if (!(await this.hasPgNet())) {
+        try {
+          await this.pool.query("CREATE EXTENSION IF NOT EXISTS pg_net");
+        } catch {
+          // Not installed and this login can't install it.
+        }
+        if (!(await this.hasPgNet())) {
+          throw new ChangeFeedUnavailableError("This database has no pg_net extension, so it can't call Satchel when a message arrives. On Supabase, turn on pg_net under Database > Extensions.");
+        }
+      }
+      // Only base64url and URL characters reach the SQL, checked above.
+      const body = `jsonb_build_object('hook', '${id}', 'id', NEW.id)`;
+      const headers = `jsonb_build_object('content-type', 'application/json', 'x-satchel-hook-token', '${token}')`;
+      try {
+        await this.tx(async (c) => {
+          await c.query(`
+            CREATE OR REPLACE FUNCTION ${this.s}.satchel_wake() RETURNS trigger
+            LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, public AS $satchel$
+            BEGIN
+              PERFORM net.http_post(url := '${address}', body := ${body}, headers := ${headers});
+              RETURN NEW;
+            END
+            $satchel$;
+            DROP TRIGGER IF EXISTS satchel_wake ON ${this.s}.records;
+            CREATE TRIGGER satchel_wake AFTER INSERT ON ${this.s}.records
+              FOR EACH ROW WHEN (NEW.type = 'message' AND NEW.data->>'wokenAt' IS NULL)
+              EXECUTE FUNCTION ${this.s}.satchel_wake();
+          `);
+          return {};
+        });
+      } catch (err) {
+        if (codeOf(err) === INSUFFICIENT_PRIVILEGE || codeOf(err) === "42883") {
+          throw new ChangeFeedUnavailableError("This database login can't add Satchel's change trigger; the database owner's login can.");
+        }
+        throw err;
+      }
+      return {};
+    },
+    stop: async () => {
+      await this.pool.query(`DROP TRIGGER IF EXISTS satchel_wake ON ${this.s}.records; DROP FUNCTION IF EXISTS ${this.s}.satchel_wake();`);
+    },
+  };
+
+  private async hasPgNet(): Promise<boolean> {
+    const { rows } = await this.pool.query(
+      `SELECT 1 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'net' AND p.proname = 'http_post' LIMIT 1`,
+    );
+    return rows.length > 0;
   }
 
   async init(): Promise<void> {

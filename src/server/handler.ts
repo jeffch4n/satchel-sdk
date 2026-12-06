@@ -18,6 +18,7 @@ import {
   type StorageTarget,
 } from "./credentials.js";
 import { followMove } from "./move.js";
+import { ensureWatch } from "./watch.js";
 import { buildMcpServer, type SpaceHandle } from "./tools.js";
 
 /** Bounded warm-lambda cache of Google OAuth access tokens (never persisted). */
@@ -31,7 +32,7 @@ function tokenCacheKey(refreshToken: string): string {
 /** Strip sealed tokens and database URLs before anything is written to logs. */
 export function redactSecrets(text: string): string {
   return text
-    .replace(/(sat1_|spc1_|satw1_|ss1_|st1_|jt1_|satr1_|satc1_|satd1_|sats1_|satt1_|sato1_)[A-Za-z0-9_-]+/g, "$1[redacted]")
+    .replace(/(sat1_|spc1_|satw1_|ss1_|st1_|jt1_|satr1_|satc1_|satd1_|sats1_|satt1_|sato1_|sath1_)[A-Za-z0-9_-]+/g, "$1[redacted]")
     .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "postgres://[redacted]");
 }
 
@@ -55,6 +56,31 @@ export interface HandlerDeps {
   fetch?: typeof fetch;
   /** DNS lookup used to refuse private addresses. Overridable for tests. */
   resolve?: (host: string) => Promise<string[]>;
+  /**
+   * Ask the user's storage to notify this server when it changes (a Drive
+   * channel or a Postgres trigger), while some agent has a wake-up endpoint.
+   * Default on; SATCHEL_STORAGE_WATCH=0 turns it off.
+   */
+  watch?: boolean;
+}
+
+/** A store a request touched, to start or renew its change notification afterwards. */
+export interface Touched {
+  satchel: Satchel;
+  target: StorageTarget;
+}
+
+/** After the answer is ready: keep each touched store's change notification in step. Never fails the request. */
+export async function keepWatching(req: Request, deps: HandlerDeps, touched: Touched[]): Promise<void> {
+  if (deps.watch === false || !touched.length) return;
+  const baseUrl = publicOrigin(req, deps.baseUrl);
+  await Promise.all(
+    touched.map((t) =>
+      ensureWatch(t.satchel, t.target, { key: deps.key, baseUrl }).catch((err) =>
+        console.error("[satchel/watch]", redactSecrets((err as Error)?.message ?? "")),
+      ),
+    ),
+  );
 }
 
 /**
@@ -102,6 +128,7 @@ export function depsFromEnv(env: Record<string, string | undefined> = process.en
   return {
     key: parseKeys(env.SATCHEL_SECRET, env.SATCHEL_SECRET_PREVIOUS),
     baseUrl: (env.SATCHEL_URL ?? "").replace(/\/$/, "") || undefined,
+    watch: env.SATCHEL_STORAGE_WATCH !== "0" && env.SATCHEL_STORAGE_WATCH !== "false",
     openStorage: async (target) => {
       if (target.kind === "postgres") {
         const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema, publicOnly: !allowPrivateDatabases(env) });
@@ -260,6 +287,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     // are answered without reading the user's sheet, which saves quota.
     let shared: SpaceHandle[] = [];
     let satchel = new Satchel(storage.adapter);
+    const touched: Touched[] = [];
     if (await callsTools(req)) {
       // If the Satchel moved (say from a Sheet to Postgres), old keys follow it there.
       const followed = await followMove(storage, { key: deps.key, open: deps.openStorage });
@@ -268,7 +296,9 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
       // A disconnected agent or a replaced key is refused here, with a reason the agent can pass on.
       const problem = credentialProblem(cred, followed.manifest);
       if (problem) return unauthorized(req, deps, problem, "invalid_token");
-      shared = await sharedSpaces(satchel, cred.agent, deps, opened);
+      const target = followed.movedTarget ? openTarget(followed.movedTarget, deps.key) : cred.storage;
+      if (target) touched.push({ satchel, target });
+      shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched);
     }
     const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -280,6 +310,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     // Read the whole body before closing storage, so no tool call is cut off.
     const body = await res.text();
     await server.close();
+    await keepWatching(req, deps, touched);
     return new Response(body || null, { status: res.status, headers: res.headers });
   } catch (err) {
     if (err instanceof StorageBusyError) return busy(err);
@@ -308,6 +339,7 @@ async function sharedSpaces(
   agent: string,
   deps: HandlerDeps,
   opened: OpenedStorage[],
+  touched: Touched[] = [],
 ): Promise<SpaceHandle[]> {
   const manifest = await priv.storage.getManifest();
   const memberId = manifest?.owner?.memberId;
@@ -327,17 +359,20 @@ async function sharedSpaces(
           if (!target) throw new Error("This space's access can't be read; join it again");
           const first = await deps.openStorage(target);
           opened.push(first);
-          const { storage, manifest: space, movedTarget } = await followMove(first, { key: deps.key, open: deps.openStorage }, memberId);
+          const { storage, manifest: spaceManifest, movedTarget } = await followMove(first, { key: deps.key, open: deps.openStorage }, memberId);
           if (storage !== first) opened.push(storage);
-          if (space?.space?.id !== link.id) throw new Error("This space was moved or deleted");
-          if (space.space.deletedAt) {
+          if (spaceManifest?.space?.id !== link.id) throw new Error("This space was moved or deleted");
+          if (spaceManifest.space.deletedAt) {
             // Its owner deleted it: drop it from this member's Satchel too.
             await priv.unlinkSpace(link.id).catch(() => undefined);
             throw new Error("This space was deleted by its owner");
           }
           // The space moved since this member last used it: keep their own link pointing at the new home.
           if (movedTarget) await priv.linkSpace({ ...link, target: movedTarget }).catch(() => undefined);
-          return new Satchel(storage.adapter, { ceiling });
+          const space = new Satchel(storage.adapter, { ceiling });
+          const spaceTarget = movedTarget ? openTarget(movedTarget, deps.key) : target;
+          if (spaceTarget) touched.push({ satchel: space, target: spaceTarget });
+          return space;
         })()),
     };
   });

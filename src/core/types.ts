@@ -103,6 +103,13 @@ export interface MessageRecord extends BaseRecord {
   expiresAt: string;
   /** Agents that have marked it read. A set: merged by union, never shrinks. */
   readBy: string[];
+  /**
+   * When a Satchel server tried to wake this message's recipients. The server
+   * that sends a message sets it when it saves it; a storage change
+   * notification sets it for a message written straight into storage. A
+   * message without it is woken when the store's change notification fires.
+   */
+  wokenAt?: string;
 }
 
 export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | MessageRecord;
@@ -258,4 +265,25 @@ export interface Manifest {
   lockedUntil?: string;
   /** This store moved; its contents live at the new home. */
   movedTo?: MovedTo;
+  /** The store's change notification, while some agent here has a wake-up endpoint. */
+  watch?: StorageWatch;
+}
+
+/**
+ * A change notification the storage itself sends to Satchel, so messages
+ * written straight into storage still wake their recipients. Kept in the
+ * store's own manifest; the server keeps nothing.
+ */
+export interface StorageWatch {
+  /** "drive": a Google Drive files.watch channel. "postgres": a trigger that calls Satchel through pg_net. */
+  kind: "drive" | "postgres";
+  /** Channel or trigger id, random. Notifications naming any other id are ignored. */
+  id: string;
+  /** Drive's id for the watched file, needed to stop the channel. */
+  resourceId?: string;
+  /** Drive channels end on their own (at most a day); Satchel renews them before then. ISO 8601. */
+  expiresAt?: string;
+  createdAt: string;
+  /** Set when this store can't send notifications (say pg_net is missing), so Satchel doesn't retry on every request. */
+  unavailable?: string;
 }

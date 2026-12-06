@@ -1,9 +1,9 @@
 import { captureFacts, captureSummary } from "../core/capture.js";
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
-import { bearerChallenge, busy, credentialFrom, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
+import { bearerChallenge, busy, credentialFrom, keepWatching, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
 import { StorageBusyError } from "../adapters/sheets.js";
-import { accessProblem, credentialProblem, InvalidCredentialError, openCredential } from "../server/credentials.js";
+import { accessProblem, credentialProblem, InvalidCredentialError, openCredential, openTarget } from "../server/credentials.js";
 import { followMove } from "../server/move.js";
 import {
   contextOf,
@@ -147,6 +147,8 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     if (problem) return deny(problem, "invalid_token");
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
+    const target = followed.movedTarget ? openTarget(followed.movedTarget, deps.key) : cred.storage;
+    if (target) await keepWatching(req, deps, [{ satchel, target }]);
     return rpc(id, { result }, v);
   } catch (err) {
     if (err instanceof StorageBusyError) return busy(err);
@@ -270,7 +272,7 @@ async function send(p: Params, ctx: Ctx): Promise<unknown> {
       threadId,
       expiresInDays: days,
     },
-    { agent: ctx.agent, idempotencyKey: `a2a:${ctx.agent}:${message.messageId}` },
+    { agent: ctx.agent, idempotencyKey: `a2a:${ctx.agent}:${message.messageId}`, wakesRecipients: true },
   );
   const record = sent.record;
   const report = sent.status === "written" ? await wakeRecipients(ctx.satchel, record, ctx.wake) : null;
