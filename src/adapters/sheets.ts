@@ -666,8 +666,10 @@ export class GoogleSheetsClient implements SheetsClient {
         expiration: String(opts.expiresAt.getTime()),
       });
     } catch (err) {
-      // Drive API off in the Google Cloud project, or the sign-in lacks access to this file.
-      if (statusOf(err) === 403) throw new ChangeFeedUnavailableError(`Google Drive refused the change notification: ${(err as Error).message}`.slice(0, 300));
+      // Drive API off in the Google Cloud project, the sign-in lacks access to this file, or Google
+      // won't call this address. Don't retry each request; Satchel tries again a day later.
+      const status = statusOf(err);
+      if (status && status >= 400 && status < 500 && status !== 429) throw new ChangeFeedUnavailableError(`Google Drive refused the change notification: ${(err as Error).message}`.slice(0, 300));
       throw err;
     }
     const expiration = Number(res.expiration);
