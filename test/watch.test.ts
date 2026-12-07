@@ -5,6 +5,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import {
   addWake,
+  ChangeFeedUnavailableError,
+  createPostgresMember,
+  dropPostgresMember,
   ensureWatch,
   FakeSheetsClient,
   handleMcpRequest,
@@ -22,7 +25,7 @@ import {
 
 const key = randomBytes(32);
 const resolve = async () => ["93.184.215.14"];
-const target = { kind: "google-sheets" as const, spreadsheetId: "s", refreshToken: "rt" };
+const target = { kind: "google-sheets" as const, spreadsheetId: "s", refreshToken: "refresh-token-must-stay-sealed" };
 
 function wakeFetch() {
   const calls: { url: string; body: any }[] = [];
@@ -91,7 +94,7 @@ describe("storage change notifications (Google Drive)", () => {
     await dots.callTool({ name: "satchel_wake_setup", arguments: { action: "add", url: "https://dots.test/wake" } });
     const c = t.channel();
     expect(c.address).toMatch(/^https:\/\/satchel\.test\/api\/hooks\/sath1_/);
-    expect(c.address).not.toContain("rt"); // the Google sign-in is sealed
+    expect(c.address).not.toContain(target.refreshToken);
     expect(c.token).toBe(hookToken(key, c.id));
     const watch = (await t.fresh().storage.getManifest())!.watch!;
     expect(watch).toMatchObject({ kind: "drive", id: c.id, resourceId: "res-fake" });
@@ -159,6 +162,36 @@ describe("storage change notifications (Google Drive)", () => {
     expect(await ensureWatch(t.fresh(), target, { key, baseUrl: "https://satchel.test" })).toBe("stopped");
     expect(t.sheet.channels.size).toBe(0);
     expect((await t.fresh().storage.getManifest())!.watch).toBeUndefined();
+  });
+
+  it("keeps a working Drive channel when a later start is refused", async () => {
+    const t = await sheetsSetup();
+    await addWake(t.owner, "dots", { url: "https://dots.test/wake" }, t.wake);
+    expect(await ensureWatch(t.fresh(), target, { key, baseUrl: "https://satchel.test" })).toBe("started");
+    const id = t.channel().id;
+    t.sheet.watch = async () => {
+      throw new ChangeFeedUnavailableError("Google Drive refused the change notification: 403");
+    };
+    const later = Date.now() + 13 * 3_600_000;
+    expect(await ensureWatch(t.fresh(), target, { key, baseUrl: "https://satchel.test", clock: () => later })).toBe("unchanged");
+    expect(t.sheet.channels.size).toBe(1);
+    expect(t.channel().id).toBe(id);
+    const watch = (await t.fresh().storage.getManifest())!.watch!;
+    expect(watch.id).toBe(id);
+    expect(watch.unavailable).toBeUndefined();
+  });
+
+  it("does not record a refusal another login could still satisfy", async () => {
+    const t = await sheetsSetup();
+    await addWake(t.owner, "dots", { url: "https://dots.test/wake" }, t.wake);
+    t.sheet.watch = async () => {
+      throw new ChangeFeedUnavailableError("This database login can't add Satchel's change trigger; the database owner's login can.", {
+        blocksStore: false,
+      });
+    };
+    expect(await ensureWatch(t.fresh(), target, { key, baseUrl: "https://satchel.test" })).toBe("unchanged");
+    expect((await t.fresh().storage.getManifest())!.watch).toBeUndefined();
+    expect(t.sheet.channels.size).toBe(0);
   });
 
   it("needs a public https address, and stays off when SATCHEL_STORAGE_WATCH=0", async () => {
@@ -264,6 +297,57 @@ if (pool) {
       expect(await ensureWatch(s, pgTarget, { key, baseUrl: "https://satchel.test" })).toBe("stopped");
       await s.sendMessage({ to: "dots", body: "After" }, { agent: "muse" });
       expect((await pool.query("SELECT count(*)::int AS n FROM net.calls")).rows[0].n).toBe(1);
+    });
+
+    it("does not let a member login mark notifications unavailable or replace the owner's trigger", async () => {
+      await pool.query(`
+        DROP SCHEMA IF EXISTS net CASCADE;
+        CREATE SCHEMA net;
+        CREATE TABLE net.calls (url text, body jsonb, headers jsonb);
+        CREATE FUNCTION net.http_post(url text, body jsonb, headers jsonb) RETURNS bigint LANGUAGE sql AS
+          $$ INSERT INTO net.calls VALUES (url, body, headers); SELECT 1::bigint $$;
+      `);
+      const schema = `w_${Date.now()}_m`;
+      schemas.push(schema);
+      const owner = new PostgresAdapter({ connection: pool, schema });
+      const satchel = new Satchel(owner);
+      await satchel.init();
+      await satchel.grant({ agent: "dots", read: ["message"], write: ["message"] });
+      await addWake(satchel, "dots", { url: "https://dots.test/wake" }, { key, resolve, fetch: wakeFetch().fetchFake });
+      const member = await createPostgresMember({ ownerUrl: url!, schema, query: (sql) => pool.query(sql) });
+      const memberAdapter = new PostgresAdapter({ connection: member.url, schema });
+      const memberSatchel = new Satchel(memberAdapter);
+      const base = { key, baseUrl: "https://satchel.test" };
+      try {
+        const refused = await memberAdapter.changeFeed
+          .start({ id: "membertry", address: "https://satchel.test/api/hooks/sath1_x", token: "tok", expiresAt: new Date(Date.now() + 60_000) })
+          .catch((err: unknown) => err);
+        expect(refused).toBeInstanceOf(ChangeFeedUnavailableError);
+        expect((refused as ChangeFeedUnavailableError).blocksStore).toBe(false);
+
+        expect(await ensureWatch(memberSatchel, { kind: "postgres", url: member.url, schema }, base)).toBe("unchanged");
+        expect((await owner.getManifest())!.watch).toBeUndefined();
+
+        expect(await ensureWatch(satchel, { kind: "postgres", url: url!, schema }, base)).toBe("started");
+        const watchId = (await owner.getManifest())!.watch!.id;
+        const later = Date.now() + 31 * 86_400_000;
+        expect(await ensureWatch(memberSatchel, { kind: "postgres", url: member.url, schema }, { ...base, clock: () => later })).toBe("unchanged");
+        const after = (await owner.getManifest())!.watch!;
+        expect(after.id).toBe(watchId);
+        expect(after.unavailable).toBeUndefined();
+        const trig = await pool.query(
+          `SELECT 1 FROM pg_trigger t
+           JOIN pg_class c ON c.oid = t.tgrelid
+           JOIN pg_namespace n ON n.oid = c.relnamespace
+           WHERE t.tgname = 'satchel_wake' AND n.nspname = $1`,
+          [schema],
+        );
+        expect(trig.rowCount).toBe(1);
+      } finally {
+        await memberAdapter.close();
+        await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1`, [member.role]);
+        await dropPostgresMember({ schema, role: member.role, query: (sql) => pool.query(sql) });
+      }
     });
   });
 } else {

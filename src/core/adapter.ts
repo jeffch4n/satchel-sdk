@@ -156,10 +156,17 @@ export interface ChangeFeed {
   stop(watch: Pick<StorageWatch, "id" | "resourceId">): Promise<void>;
 }
 
-/** This store can't send change notifications (say pg_net isn't installed). Not retried on every request. */
+/**
+ * This store can't send change notifications (say pg_net isn't installed).
+ * By default Satchel records that on the store and waits a day, so it is not
+ * retried on every request. `blocksStore: false` means this login can't start
+ * the feed but another login might, so the failure is not recorded.
+ */
 export class ChangeFeedUnavailableError extends Error {
-  constructor(message: string) {
+  readonly blocksStore: boolean;
+  constructor(message: string, opts: { blocksStore?: boolean } = {}) {
     super(message);
     this.name = "ChangeFeedUnavailableError";
+    this.blocksStore = opts.blocksStore !== false;
   }
 }
