@@ -15,7 +15,10 @@ import {
   SheetsAdapter,
   StorageBusyError,
   USER,
+  VersionConflictError,
   withRetry,
+  type ContextRecord,
+  type LogEvent,
   type ThreadRecord,
 } from "../src/index.js";
 import { conformance } from "../src/testing/conformance.js";
@@ -63,15 +66,15 @@ describe("Google Sheets adapter", () => {
     await s.sweepExpiredMessages();
     await s.recipients();
     await s.markRead("dots", inbox.map((m) => m.id));
-    expect(client.calls.read).toBe(2); // the tabs once, and the log once for the writes
+    expect(client.calls.read).toBe(3); // the tabs once, the log once for the writes, then one read-back
     expect(client.calls.write).toBe(1); // all message deletes and log rows batched into one write
 
-    // Without the cache each call reads afresh, but still in one read, and a write is one write.
+    // Without the cache each call reads afresh. A write is still one write; the extra read is the read-back.
     client.calls.read = client.calls.write = 0;
     const plain = new Satchel(new SheetsAdapter(client));
     await plain.write({ type: "preference", title: "Window seat" }, { agent: USER });
     expect(client.calls.write).toBe(1);
-    expect(client.calls.read).toBeLessThanOrEqual(3);
+    expect(client.calls.read).toBeLessThanOrEqual(4);
   });
 
   it("retries 429s with backoff, then gives a clear busy error", async () => {
@@ -133,11 +136,12 @@ describe("Google Sheets adapter", () => {
 
     const rows = client.data.get("Threads")!;
     const plainRow = rows[1];
-    // id … updated_at, decided, still_open, next, assignee, row_hash, then four empty history cells.
+    // id … updated_at, decided, still_open, next, assignee, row_hash, four empty history cells, then the writer token.
     // Citations do not add a column; they are written into the decided cell.
-    expect(plainRow).toHaveLength(20);
+    expect(plainRow).toHaveLength(21);
     expect(plainRow[11]).toBe("Apr 3 to 12");
-    expect(plainRow.slice(16)).toEqual(["", "", "", ""]);
+    expect(plainRow.slice(16, 20)).toEqual(["", "", "", ""]);
+    expect(plainRow[20]).not.toBe("");
 
     // A cell written by an older Satchel: plain text, same columns.
     const planted = [...plainRow];
@@ -154,7 +158,7 @@ describe("Google Sheets adapter", () => {
     );
     expect(cited.status).toBe("written");
     const citedRow = client.data.get("Threads")!.find((r) => r[0] === plain.record.id)!;
-    expect(citedRow).toHaveLength(20);
+    expect(citedRow).toHaveLength(21);
     expect(citedRow[11]).toBe(`Apr 3 to 12 [[src:${mem.record.id}]]`);
     expect(citedRow[15]).not.toBe(plainRow[15]);
     expect(await s.storage.get(plain.record.id)).toMatchObject({
@@ -168,7 +172,285 @@ describe("Google Sheets adapter", () => {
     const kept = await s.storage.get(plain.record.id);
     expect(kept).toMatchObject({ next: "Book", citations: { "Apr 3 to 12": ["someone-else"] } });
   });
+
+  it("read-back gives one interleaved writer VersionConflictError and keeps the winner", async () => {
+    const client = new FakeSheetsClient();
+    const satchel = new Satchel(new SheetsAdapter(client));
+    await satchel.init();
+    const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const id = created.record.id;
+    const a = new SheetsAdapter(client);
+    const b = new SheetsAdapter(client);
+    const rec = (body: string, key: string) => {
+      const record: ContextRecord = { ...created.record, body, version: 2, updatedAt: "2026-12-07T00:00:00.000Z" };
+      const event: LogEvent = {
+        at: record.updatedAt, action: "update", recordId: id, recordType: "preference",
+        agent: USER, version: 2, idempotencyKey: key, record,
+      };
+      return { record, event };
+    };
+    const left = rec("$250", "key-a");
+    const right = rec("$300", "key-b");
+
+    // Both pass the version check, A writes, B overwrites, then both read back.
+    const gate = holdSheetWrites(client, new Set(["key-a", "key-b"]));
+    const pA = a.put(left.record, 1, left.event);
+    const pB = b.put(right.record, 1, right.event);
+    await gate.bothWaiting();
+    const first = gate.releaseWrite("key-a");
+    await gate.applied(first.i);
+    const second = gate.releaseWrite("key-b");
+    await gate.applied(second.i);
+    gate.disarm();
+    gate.releaseReadBack(first.i);
+    gate.releaseReadBack(second.i);
+
+    const lost = await pA.catch((e: unknown) => e);
+    const won = await pB;
+    expect(lost).toBeInstanceOf(VersionConflictError);
+    const err = lost as VersionConflictError;
+    expect(err.name).toBe("VersionConflictError");
+    expect(err.recordId).toBe(id);
+    expect(err.expected).toBe(1);
+    expect(err.current).toMatchObject({ body: "$300", version: 2 });
+    expect(won).toMatchObject({ replayed: false, record: { body: "$300", version: 2 } });
+    expect(await a.get(id)).toMatchObject({ body: "$300", version: 2 });
+
+    const log = await a.readLog({ recordId: id });
+    expect(log.map((e) => e.idempotencyKey)).toContain("key-b");
+    expect(log.map((e) => e.idempotencyKey)).not.toContain("key-a");
+
+    // The loser's retry is the same conflict, not a false replay of a write that did not stick.
+    client.calls.write = 0;
+    const retryLost = await a.put(left.record, 1, left.event).catch((e: unknown) => e);
+    expect(retryLost).toBeInstanceOf(VersionConflictError);
+    expect(client.calls.write).toBe(0);
+    expect(await a.get(id)).toMatchObject({ body: "$300" });
+
+    // The winner's retry is idempotent and does not write again.
+    client.calls.write = 0;
+    const retryWon = await b.put(right.record, 1, right.event);
+    expect(retryWon.replayed).toBe(true);
+    expect(retryWon.record).toMatchObject({ body: "$300", version: 2 });
+    expect(client.calls.write).toBe(0);
+    expect((await b.readLog({ recordId: id })).filter((e) => e.idempotencyKey === "key-b")).toHaveLength(1);
+    expect((await b.readLog({ recordId: id })).map((e) => e.idempotencyKey)).not.toContain("key-a");
+  });
+
+  it("treats an overlapping retry of the same key as a replay and keeps the first record", async () => {
+    const client = new FakeSheetsClient();
+    const satchel = new Satchel(new SheetsAdapter(client));
+    await satchel.init();
+    const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const id = created.record.id;
+    const a = new SheetsAdapter(client);
+    const b = new SheetsAdapter(client);
+    const rec = (body: string) => {
+      const record: ContextRecord = { ...created.record, body, version: 2, updatedAt: "2026-12-07T00:00:00.000Z" };
+      const event: LogEvent = {
+        at: record.updatedAt, action: "update", recordId: id, recordType: "preference",
+        agent: USER, version: 2, idempotencyKey: "same-key", record,
+      };
+      return { record, event };
+    };
+    const first = rec("$250");
+    const second = rec("$999");
+    const gate = holdSheetWrites(client, new Set(["same-key"]));
+    const pA = a.put(first.record, 1, first.event);
+    const pB = b.put(second.record, 1, second.event);
+    await gate.bothWaiting();
+    const earlier = gate.releaseWrite("same-key");
+    await gate.applied(earlier.i);
+    const later = gate.releaseWrite("same-key");
+    await gate.applied(later.i);
+    gate.disarm();
+    gate.releaseReadBack(earlier.i);
+    gate.releaseReadBack(later.i);
+
+    const results = await Promise.all([pA, pB]);
+    const replayed = results.filter((r) => r.replayed);
+    const written = results.filter((r) => !r.replayed);
+    expect(written).toHaveLength(1);
+    expect(replayed).toHaveLength(1);
+    expect(written[0].record).toMatchObject({ body: earlier.body, version: 2 });
+    expect(await a.get(id)).toMatchObject({ body: earlier.body, version: 2 });
+    expect((await a.readLog({ recordId: id })).filter((e) => e.idempotencyKey === "same-key")).toHaveLength(1);
+
+    const again = await a.put(second.record, 1, second.event);
+    expect(again.replayed).toBe(true);
+    expect(await a.get(id)).toMatchObject({ body: earlier.body, version: 2 });
+  });
+
+  it("lets the second writer win if their write lands after the first read-back", async () => {
+    const client = new FakeSheetsClient();
+    const satchel = new Satchel(new SheetsAdapter(client));
+    await satchel.init();
+    const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const a = new SheetsAdapter(client);
+    const b = new SheetsAdapter(client);
+    const rec = (body: string, key: string): { record: ContextRecord; event: LogEvent } => {
+      const record = { ...created.record, body, version: 2, updatedAt: "2026-12-07T00:00:00.000Z" };
+      return {
+        record,
+        event: {
+          at: record.updatedAt, action: "update", recordId: record.id, recordType: "preference",
+          agent: USER, version: 2, idempotencyKey: key, record,
+        },
+      };
+    };
+    const left = rec("$250", "early");
+    const right = rec("$300", "late");
+    const gate = holdSheetWrites(client, new Set(["early", "late"]));
+    const pA = a.put(left.record, 1, left.event);
+    const pB = b.put(right.record, 1, right.event);
+    await gate.bothWaiting();
+    // A writes and reads its own token back before B is allowed to write.
+    const early = gate.releaseWrite("early");
+    await gate.applied(early.i);
+    gate.releaseReadBack(early.i);
+    const wonEarly = await pA;
+    const late = gate.releaseWrite("late");
+    await gate.applied(late.i);
+    gate.disarm();
+    gate.releaseReadBack(late.i);
+    const wonLate = await pB;
+    expect(wonEarly.replayed).toBe(false);
+    expect(wonLate.replayed).toBe(false);
+    // Sheets cannot reject B: A's check already finished, and B's read-back sees B's own token.
+    expect(await a.get(created.record.id)).toMatchObject({ body: "$300", version: 2 });
+  });
+
+  it("conflicts a second create of the same id when the writes overlap", async () => {
+    const client = new FakeSheetsClient();
+    const satchel = new Satchel(new SheetsAdapter(client));
+    await satchel.init();
+    const a = new SheetsAdapter(client);
+    const b = new SheetsAdapter(client);
+    const record = (title: string): ContextRecord => ({
+      id: "fixed-id", type: "preference", title, body: "", version: 1, status: "suggested",
+      sensitivity: "normal", source: { agent: USER }, createdAt: "2026-12-07T00:00:00.000Z", updatedAt: "2026-12-07T00:00:00.000Z",
+    });
+    const event = (record: ContextRecord, key: string): LogEvent => ({
+      at: record.updatedAt, action: "create", recordId: record.id, recordType: "preference",
+      agent: USER, version: 1, idempotencyKey: key, record,
+    });
+    const left = record("A");
+    const right = record("B");
+    const gate = holdSheetWrites(client, new Set(["create-a", "create-b"]));
+    const pA = a.put(left, 0, event(left, "create-a"));
+    const pB = b.put(right, 0, event(right, "create-b"));
+    await gate.bothWaiting();
+    const first = gate.releaseWrite("create-a");
+    await gate.applied(first.i);
+    const second = gate.releaseWrite("create-b");
+    await gate.applied(second.i);
+    gate.disarm();
+    gate.releaseReadBack(first.i);
+    gate.releaseReadBack(second.i);
+    const won = await pA;
+    const lost = await pB.catch((e: unknown) => e);
+    expect(won.replayed).toBe(false);
+    expect(lost).toBeInstanceOf(VersionConflictError);
+    expect(await a.get("fixed-id")).toMatchObject({ title: "A", version: 1 });
+    expect((await a.list("preference")).filter((r) => r.id === "fixed-id")).toHaveLength(1);
+    const retry = await b.put(right, 0, event(right, "create-b")).catch((e: unknown) => e);
+    expect(retry).toBeInstanceOf(VersionConflictError);
+  });
+
+  it("costs one write on a successful put and a second write only to drop a lost log row", async () => {
+    const client = new FakeSheetsClient();
+    const satchel = new Satchel(new SheetsAdapter(client));
+    await satchel.init();
+    const created = await satchel.write({ type: "memory", title: "Note", body: "one" }, { agent: USER });
+    if (created.status !== "written") throw new Error("not written");
+    const sheet = new SheetsAdapter(client);
+    const record: ContextRecord = { ...created.record, body: "two", version: 2, updatedAt: "2026-12-07T00:00:00.000Z" };
+    const event: LogEvent = {
+      at: record.updatedAt, action: "update", recordId: record.id, recordType: "memory",
+      agent: USER, version: 2, idempotencyKey: "once", record,
+    };
+    client.calls.read = client.calls.write = 0;
+    const put = await sheet.put(record, 1, event);
+    expect(put.replayed).toBe(false);
+    expect(client.calls.write).toBe(1);
+    expect(client.calls.read).toBe(2); // the version check (records + log) and the read-back
+  });
 });
+
+/**
+ * Pause matching writes so a test can order two adapters: both read, then one
+ * write, then the other, then each read-back. Release by idempotency key, in
+ * the order the test wants the grid to change.
+ */
+function holdSheetWrites(client: FakeSheetsClient, keys: Set<string>) {
+  let arm = true;
+  let arrived = 0;
+  let resolveBoth!: () => void;
+  const bothWaiting = new Promise<void>((resolve) => (resolveBoth = resolve));
+  const queues = new Map<string, number[]>();
+  const releaseWriteFns: (() => void)[] = [];
+  const untilApplied: Promise<void>[] = [];
+  const markApplied: (() => void)[] = [];
+  const releaseReadBackFns: (() => void)[] = [];
+  const bodies: string[] = [];
+  const which = new WeakMap<object, number>();
+  let seq = 0;
+  const keyOf = (changes: { kind: string; tab: string; rows?: string[][] }[]): { key?: string; body: string } => {
+    for (const c of changes) {
+      if (c.kind !== "append" || c.tab !== "Log") continue;
+      const key = c.rows?.[0]?.[6];
+      const raw = c.rows?.[0]?.[7] ?? "";
+      const body = raw ? (JSON.parse(raw) as { body?: string }).body ?? "" : "";
+      return { key, body };
+    }
+    return { body: "" };
+  };
+  client.beforeWrite = async (changes) => {
+    if (!arm) return;
+    const found = keyOf(changes);
+    if (!found.key || !keys.has(found.key)) return;
+    const i = seq++;
+    which.set(changes, i);
+    bodies[i] = found.body;
+    untilApplied[i] = new Promise<void>((resolve) => (markApplied[i] = resolve));
+    const writeAllowed = new Promise<void>((resolve) => (releaseWriteFns[i] = resolve));
+    const q = queues.get(found.key) ?? [];
+    q.push(i);
+    queues.set(found.key, q);
+    arrived++;
+    if (arrived === 2) resolveBoth();
+    await writeAllowed;
+  };
+  client.afterWrite = async (changes) => {
+    if (!arm) return;
+    const i = which.get(changes);
+    if (i === undefined) return;
+    const readBackAllowed = new Promise<void>((resolve) => (releaseReadBackFns[i] = resolve));
+    markApplied[i]();
+    await readBackAllowed;
+  };
+  return {
+    bothWaiting: () => Promise.race([
+      bothWaiting,
+      new Promise<void>((_, reject) => setTimeout(() => reject(new Error("writers did not reach the sheet write")), 2000)),
+    ]),
+    releaseWrite: (key: string) => {
+      const q = queues.get(key);
+      const i = q?.shift();
+      if (i === undefined || !releaseWriteFns[i]) throw new Error(`no writer waiting for ${key}`);
+      releaseWriteFns[i]();
+      return { i, body: bodies[i] };
+    },
+    applied: (i: number) => untilApplied[i],
+    releaseReadBack: (i: number) => releaseReadBackFns[i](),
+    disarm: () => {
+      arm = false;
+    },
+  };
+}
 
 describe("migration", () => {
   it("moves messages and their read state from a Sheet to another backend", async () => {

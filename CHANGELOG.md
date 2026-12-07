@@ -2,6 +2,12 @@
 
 Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` tag is taken from the matching section below.
 
+## Unreleased
+
+### Fixed
+
+- Google Sheets reads a version-checked write back. If another writer owns the row, the loser gets `VersionConflictError` (the same error as Postgres) and that write is not kept. A retry of a key that landed is still a replay. One window remains: a write that lands after the other writer has already read its own token back can still overwrite the row. Postgres has no such window.
+
 ## 0.2.0 - 2026-12-07
 
 ### Added
