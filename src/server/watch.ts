@@ -114,6 +114,10 @@ export async function ensureWatch(satchel: Satchel, target: StorageTarget, deps:
     if (!next.expiresAt) delete next.expiresAt;
   } catch (err) {
     if (!(err instanceof ChangeFeedUnavailableError)) throw err;
+    // A shared-space member often cannot start this while the owner can.
+    // Recording the failure would change watch.id, so the next notification
+    // looks stale, and a Drive renewal would stop the channel that still works.
+    if ((current && !current.unavailable) || !err.blocksStore) return "unchanged";
     next = { kind: feed.kind, id, createdAt, unavailable: err.message.slice(0, 300) };
   }
   manifest.watch = next;

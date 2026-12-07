@@ -118,7 +118,12 @@ export class PostgresAdapter implements StorageAdapter {
         });
       } catch (err) {
         if (codeOf(err) === INSUFFICIENT_PRIVILEGE || codeOf(err) === "42883") {
-          throw new ChangeFeedUnavailableError("This database login can't add Satchel's change trigger; the database owner's login can.");
+          // 42501: this login can't create the trigger; the owner's can. Don't
+          // record that on the shared manifest. 42883: the function is missing
+          // for every login, so the wait still applies.
+          throw new ChangeFeedUnavailableError("This database login can't add Satchel's change trigger; the database owner's login can.", {
+            blocksStore: codeOf(err) !== INSUFFICIENT_PRIVILEGE,
+          });
         }
         throw err;
       }
