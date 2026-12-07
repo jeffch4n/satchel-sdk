@@ -41,7 +41,7 @@ await migrate(satchel.storage, new PostgresAdapter({ connection: process.env.DAT
 
 ## Rules Satchel enforces
 
-- **Writers send the version they read.** A stale write is not applied. Both versions are kept, and `conflicts()` lists them for the user.
+- **Writers send the version they read.** A stale write is not applied. Postgres rejects it in the same transaction as the write. Google Sheets has no conditional cell update, so the adapter writes the row with a writer token and reads it back; if another writer owns the row, the loser gets the same conflict and the winner's row stays. One window remains: a write that lands after the other writer has already read its own token back can still overwrite it. [Shared spaces](docs/SHARED-SPACES.md#conflict-handling) spells that out. Both versions are kept, and `conflicts()` lists them for the user.
 - **Retries are safe.** The same idempotency key is never applied twice.
 - **Leaving a field out never erases it.** Deleting is a separate, explicit call.
 - **Only a user statement or evidence can confirm.** Setting `status: "confirmed"` needs `confirmedBy`.

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { sheets as googleSheets, type sheets_v4 } from "@googleapis/sheets";
 import {
   ChangeFeedUnavailableError,
@@ -69,17 +69,64 @@ const COMMON = [
  * still line up. Empty cells mean the record is current.
  */
 const LIFE = ["superseded_by", "forgotten_at", "forgotten_by", "supersedes"];
+/**
+ * Last column on every record tab, and on the log. Not part of the row hash:
+ * it is how a read-back tells two writers apart, not something a person edits.
+ * Older sheets simply don't have the cell; an empty token means "written
+ * before read-back existed".
+ */
+const TOKEN = "writer_token";
 export const HEADERS: Record<keyof typeof TABS, string[]> = {
-  manifest: ["key", "value"],
-  preference: [...COMMON, "row_hash", ...LIFE],
-  memory: [...COMMON, "kind", "row_hash", ...LIFE],
-  thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash", ...LIFE],
+  manifest: ["key", "value", TOKEN],
+  preference: [...COMMON, "row_hash", ...LIFE, TOKEN],
+  memory: [...COMMON, "kind", "row_hash", ...LIFE, TOKEN],
+  thread: [...COMMON, "decided", "still_open", "next_step", "assignee", "row_hash", ...LIFE, TOKEN],
   // woken_at is machine state, after the history columns, and not in the row hash.
-  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash", ...LIFE, "woken_at"],
-  log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json"],
+  message: [...COMMON, "to", "reply_to", "thread_id", "expires_at", "read_by", "row_hash", ...LIFE, "woken_at", TOKEN],
+  log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json", TOKEN],
 };
 
 const HASH_COL: Record<RecordType, number> = { preference: 11, memory: 12, thread: 15, message: 16 };
+
+/** Column of `writer_token`. Messages keep `woken_at` between the history columns and the token. */
+function tokenIndex(type: RecordType): number {
+  return HASH_COL[type] + 1 + LIFE.length + (type === "message" ? 1 : 0);
+}
+
+/**
+ * `nonce:idempotencyKey`. The nonce makes two attempts of one key look
+ * different on the sheet; the key is what a retry recognizes.
+ */
+function makeToken(idempotencyKey: string): string {
+  return `${randomBytes(6).toString("base64url")}:${idempotencyKey}`;
+}
+
+function tokenKey(token: string): string {
+  const i = token.indexOf(":");
+  return i < 0 ? token : token.slice(i + 1);
+}
+
+function cellToken(type: RecordType, row: string[]): string {
+  return row[tokenIndex(type)] ?? "";
+}
+
+function stampToken(type: RecordType, row: string[], token: string): string[] {
+  const copy = [...row];
+  const at = tokenIndex(type);
+  while (copy.length <= at) copy.push("");
+  copy[at] = token;
+  return copy;
+}
+
+function cellsEqual(a: string[], b: string[]): boolean {
+  const n = Math.max(a.length, b.length);
+  for (let i = 0; i < n; i++) if ((a[i] ?? "") !== (b[i] ?? "")) return false;
+  return true;
+}
+
+function recordJson(record: ContextRecord | undefined): string {
+  return record ? JSON.stringify(record) : "";
+}
 
 /** Content hash of human-editable fields so manual Sheet edits aren't silently overwritten. */
 function rowHash(r: ContextRecord): string {
@@ -203,9 +250,10 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
   }
 }
 
-const eventToRow = (e: LogEvent): string[] => [
+const eventToRow = (e: LogEvent, token = ""): string[] => [
   e.at, e.action, e.recordId, e.recordType, e.agent, String(e.version), e.idempotencyKey,
-  e.record ? JSON.stringify(e.record) : "",
+  recordJson(e.record),
+  token,
 ];
 
 function rowToEvent(row: string[]): LogEvent {
@@ -226,6 +274,40 @@ const RECORD_TABS: string[] = RECORD_TYPES.map((t) => TABS[t]);
 const headersOf = (tab: string): string[] =>
   HEADERS[(Object.keys(TABS) as (keyof typeof TABS)[]).find((k) => TABS[k] === tab)!];
 
+/** One version-checked write waiting for its read-back. `previous` is the raw row before this attempt, or null for a create. */
+interface ApplyAttempt {
+  kind: "apply";
+  writes: RecordWrite[];
+  previous: Map<string, string[] | null>;
+  tokens: Map<string, string>;
+}
+
+interface RemoveAttempt {
+  kind: "remove";
+  id: string;
+  ifVersion: number;
+  event: LogEvent;
+  token: string;
+  type: RecordType;
+}
+
+interface ManifestAttempt {
+  kind: "manifest";
+  token: string;
+  expected: number;
+}
+
+type Attempt = ApplyAttempt | RemoveAttempt | ManifestAttempt;
+
+interface LoadedRow {
+  record: ContextRecord;
+  index: number;
+  handEdited: boolean;
+  token: string;
+  row: string[];
+  type: RecordType;
+}
+
 export interface SheetsAdapterOptions {
   /**
    * Keep what was read for the life of this adapter, and keep it up to date
@@ -241,14 +323,21 @@ export interface SheetsAdapterOptions {
  * Drive, a tab per record type, one row per record. People can read and edit
  * it by hand.
  *
- * Quota: Google allows about 60 reads and 60 writes a minute per user. Every
- * call here costs at most one read (all record tabs at once, plus the log when
- * a write needs it) and one write (the record and its log row together).
+ * Quota: Google allows about 60 reads and 60 writes a minute per user. A
+ * successful mutation is still one write (the record and its log row, in one
+ * batchUpdate) plus one read-back. Losing the race adds a second write that
+ * drops the log row that no longer matches the sheet. A lock row would spend
+ * that extra write on every mutation, including the ones nobody races.
  *
- * Limitation: the Sheets API has no transactions, so the version check and
- * the write are two calls. Two agents writing the same record in the same
- * second could both succeed; the log still records both. Postgres has no
- * such gap.
+ * Sheets has no conditional update: a batchUpdate cannot stop when a cell
+ * isn't the value we expect, so the read-back is the tightest check that
+ * keeps the common path at one write. It does not close the race completely.
+ * If this writer reads its own token back and returns, and another writer who
+ * already sampled the old version then overwrites the row, both calls succeed.
+ * That window is one read-back round trip. Deletes are also by row index, so
+ * two deletes can both observe the row gone, and a delete racing an update can
+ * land on a shifted index. Postgres checks the version inside the write's
+ * transaction and has neither gap.
  */
 export class SheetsAdapter implements StorageAdapter {
   readonly kind = "google-sheets";
@@ -257,6 +346,8 @@ export class SheetsAdapter implements StorageAdapter {
   private log?: string[][];
   private loading?: Promise<void>;
   private batchQueue?: RowWrite[];
+  /** Version-checked writes queued by runBatch, confirmed once after the flush. */
+  private checks?: Attempt[];
 
   constructor(
     private readonly client: SheetsClient,
@@ -303,8 +394,14 @@ export class SheetsAdapter implements StorageAdapter {
       throw new VersionConflictError("manifest", manifest.manifestVersion, null);
     }
     const next: Manifest = { ...manifest, manifestVersion: existing ? (existing.manifestVersion ?? 0) + 1 : (manifest.manifestVersion ?? 1) };
-    const row = ["manifest", JSON.stringify(next)];
-    await this.commit([index < 0 ? { kind: "append", tab: TABS.manifest, rows: [row] } : { kind: "update", tab: TABS.manifest, index, row }]);
+    const token = makeToken("manifest");
+    const row = ["manifest", JSON.stringify(next), token];
+    const attempt: ManifestAttempt = { kind: "manifest", token, expected: existing?.manifestVersion ?? 0 };
+    await this.commit([
+      { kind: "update", tab: TABS.manifest, index: -1, row: [...headersOf(TABS.manifest)] },
+      index < 0 ? { kind: "append", tab: TABS.manifest, rows: [row] } : { kind: "update", tab: TABS.manifest, index, row },
+    ]);
+    await this.afterWrite(attempt);
   }
 
   async list(type?: RecordType): Promise<ContextRecord[]> {
@@ -343,36 +440,54 @@ export class SheetsAdapter implements StorageAdapter {
     this.begin();
     if (!writes.length) return { replayed: false };
     await this.load(true, true);
-    if (this.seen(writes[0].event.idempotencyKey)) return { replayed: true };
+    const prior = this.judge(writes[0].event.idempotencyKey);
+    if (prior === "replay") return { replayed: true };
+    if (prior) {
+      await this.dropAttempt(writes[0].event.idempotencyKey);
+      throw prior;
+    }
+    const previous = new Map<string, string[] | null>();
+    const tokens = new Map<string, string>();
     const changes: RowWrite[] = [];
+    const logRows: string[][] = [];
     for (const w of writes) {
       const found = await this.find(w.record.id);
+      previous.set(w.record.id, found ? [...found.row] : null);
       if (found?.handEdited) throw new VersionConflictError(w.record.id, w.ifVersion, found.record);
       if ((found?.record.version ?? 0) !== w.ifVersion || (found && found.record.type !== w.record.type)) {
         throw new VersionConflictError(w.record.id, w.ifVersion, found?.record ?? null);
       }
+      const token = makeToken(w.event.idempotencyKey);
+      tokens.set(w.event.idempotencyKey, token);
       const tab = TABS[w.record.type];
-      const row = recordToRow(w.record);
+      const row = stampToken(w.record.type, recordToRow(w.record), token);
       changes.push(found ? { kind: "update", tab, index: found.index, row } : { kind: "append", tab, rows: [row] });
+      logRows.push(eventToRow(w.event, token));
     }
-    changes.push({ kind: "append", tab: TABS.log, rows: writes.map((w) => eventToRow(w.event)) });
+    changes.push({ kind: "append", tab: TABS.log, rows: logRows });
     await this.commit(changes);
-    return { replayed: false };
+    return this.afterWrite({ kind: "apply", writes, previous, tokens });
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
     this.begin();
     await this.load(true, true);
-    if (this.seen(event.idempotencyKey)) return { replayed: true };
+    const prior = this.judge(event.idempotencyKey);
+    if (prior === "replay") return { replayed: true };
+    if (prior) {
+      await this.dropAttempt(event.idempotencyKey);
+      throw prior;
+    }
     const found = await this.find(id);
     if (!found || found.record.version !== ifVersion) {
       throw new VersionConflictError(id, ifVersion, found?.record ?? null);
     }
+    const token = makeToken(event.idempotencyKey);
     await this.commit([
       { kind: "delete", tab: TABS[found.record.type], index: found.index },
-      { kind: "append", tab: TABS.log, rows: [eventToRow(event)] },
+      { kind: "append", tab: TABS.log, rows: [eventToRow(event, token)] },
     ]);
-    return { replayed: false };
+    return this.afterWrite({ kind: "remove", id, ifVersion, event, token, type: found.record.type });
   }
 
   async appendLog(event: LogEvent): Promise<void> {
@@ -403,7 +518,7 @@ export class SheetsAdapter implements StorageAdapter {
       const rows = records.filter((r) => r.type === t).map(recordToRow);
       if (rows.length) changes.push({ kind: "append", tab: TABS[t], rows });
     }
-    if (log.length) changes.push({ kind: "append", tab: TABS.log, rows: log.map(eventToRow) });
+    if (log.length) changes.push({ kind: "append", tab: TABS.log, rows: log.map((e) => eventToRow(e)) });
     if (changes.length) await this.commit(changes);
   }
 
@@ -414,24 +529,27 @@ export class SheetsAdapter implements StorageAdapter {
   async runBatch<T>(fn: () => Promise<T>): Promise<T> {
     if (this.batchQueue) return fn();
     this.batchQueue = [];
+    this.checks = [];
     try {
       const result = await fn();
-      const pending = this.batchQueue;
+      const queued = this.batchQueue;
+      const checks = this.checks ?? [];
       this.batchQueue = undefined;
-      if (pending.length) {
+      this.checks = undefined;
+      if (queued.length) {
         try {
-          await this.client.write(pending);
+          await this.client.write(queued);
         } catch (err) {
-          this.tabs = undefined;
-          this.log = undefined;
+          this.invalidateCache();
           throw err;
         }
       }
+      if (checks.length) await this.confirmQueued(checks);
       return result;
     } catch (err) {
       this.batchQueue = undefined;
-      this.tabs = undefined;
-      this.log = undefined;
+      this.checks = undefined;
+      this.invalidateCache();
       throw err;
     }
   }
@@ -495,7 +613,7 @@ export class SheetsAdapter implements StorageAdapter {
    * so a sheet made before the history columns existed grows them on the next edit.
    */
   private async commit(changes: RowWrite[]): Promise<void> {
-    const all = this.withHeaders(changes);
+    const all = this.withHeaders(this.orderWrites(changes));
     if (this.batchQueue) {
       this.batchQueue.push(...all);
     } else {
@@ -535,16 +653,39 @@ export class SheetsAdapter implements StorageAdapter {
     return [...headers, ...changes];
   }
 
-  private async find(id: string): Promise<{ record: ContextRecord; index: number; handEdited: boolean } | null> {
-    const tabs = await this.records();
+  /** Deletes in one tab go highest index first so earlier indexes stay put. */
+  private orderWrites(changes: RowWrite[]): RowWrite[] {
+    const keep: RowWrite[] = [];
+    const dels: Extract<RowWrite, { kind: "delete" }>[] = [];
+    for (const c of changes) {
+      if (c.kind === "delete") dels.push(c);
+      else keep.push(c);
+    }
+    dels.sort((a, b) => (a.tab === b.tab ? b.index - a.index : a.tab.localeCompare(b.tab)));
+    return [...keep, ...dels];
+  }
+
+  private async find(id: string): Promise<LoadedRow | null> {
+    await this.records();
+    return this.findLoaded(id);
+  }
+
+  private findLoaded(id: string): LoadedRow | null {
+    if (!this.tabs) return null;
     for (const t of RECORD_TYPES) {
-      const rows = tabs.get(TABS[t])!;
+      const rows = this.tabs.get(TABS[t]) ?? [];
       const index = rows.findIndex((r) => r[0] === id);
       if (index >= 0) {
         const record = rowToRecord(t, rows[index]);
         const storedHash = rows[index][HASH_COL[t]] ?? "";
-        const handEdited = Boolean(storedHash && storedHash !== rowHash(record));
-        return { record, index, handEdited };
+        return {
+          record,
+          index,
+          handEdited: Boolean(storedHash && storedHash !== rowHash(record)),
+          token: cellToken(t, rows[index]),
+          row: rows[index],
+          type: t,
+        };
       }
     }
     return null;
@@ -552,6 +693,255 @@ export class SheetsAdapter implements StorageAdapter {
 
   private seen(key: string): boolean {
     return this.log!.some((r) => r[6] === key);
+  }
+
+  /**
+   * The key is already in the log. A retry of a write that landed is a replay.
+   * A key whose row was overwritten by a different writer, at the version this
+   * key claims, is a phantom: the batch landed and then lost the read-back,
+   * and the process died before the log row was removed. A later version counts
+   * as a replay, matching Postgres (the key was applied, then someone else wrote).
+   * That is wrong in one case: this key lost, and a third writer has since
+   * moved the version on. Sheets keeps only the latest token, so that history
+   * is gone.
+   */
+  private judge(key: string): "replay" | VersionConflictError | null {
+    const logged = this.log!.find((r) => r[6] === key);
+    if (!logged) return null;
+    const event = rowToEvent(logged);
+    const found = this.findLoaded(event.recordId);
+    if (event.action === "delete") {
+      if (!found) return "replay";
+      // The row is still here, so this delete is not what the sheet shows.
+      return new VersionConflictError(event.recordId, event.version, found.record);
+    }
+    if (!found) return "replay";
+    if (!found.token || tokenKey(found.token) === key) return "replay";
+    if (found.record.version > event.version) return "replay";
+    const expected = event.action === "create" || event.version < 1 ? 0 : event.version - 1;
+    return new VersionConflictError(event.recordId, expected, found.record);
+  }
+
+  /** Queue the read-back while a batch is open; otherwise do it now. */
+  private async afterWrite(attempt: ApplyAttempt): Promise<{ replayed: boolean }>;
+  private async afterWrite(attempt: RemoveAttempt): Promise<{ replayed: boolean }>;
+  private async afterWrite(attempt: ManifestAttempt): Promise<void>;
+  private async afterWrite(attempt: Attempt): Promise<{ replayed: boolean } | void> {
+    if (this.batchQueue) {
+      (this.checks ??= []).push(attempt);
+      return attempt.kind === "manifest" ? undefined : { replayed: false };
+    }
+    if (attempt.kind === "manifest") {
+      await this.confirmQueued([attempt]);
+      return;
+    }
+    const [result] = await this.confirmQueued([attempt]);
+    return result ?? { replayed: false };
+  }
+
+  /** One read for every queued attempt, then the same checks a single write uses. */
+  private async confirmQueued(checks: Attempt[]): Promise<{ replayed: boolean }[]> {
+    const tabs = new Set<string>([TABS.log]);
+    for (const c of checks) {
+      if (c.kind === "apply") for (const w of c.writes) tabs.add(TABS[w.record.type]);
+      else if (c.kind === "remove") tabs.add(TABS[c.type]);
+      else tabs.add(TABS.manifest);
+    }
+    this.adopt(await this.client.read([...tabs]));
+    const results: { replayed: boolean }[] = [];
+    for (const c of checks) {
+      if (c.kind === "apply") results.push(await this.settleApply(c));
+      else if (c.kind === "remove") results.push(await this.settleRemove(c));
+      else {
+        this.settleManifest(c);
+        results.push({ replayed: false });
+      }
+    }
+    return results;
+  }
+
+  private adopt(fresh: Map<string, string[][]>): void {
+    if (!this.tabs) this.tabs = new Map();
+    for (const [tab, rows] of fresh) {
+      const copy = rows.map((r) => [...r]);
+      if (tab === TABS.log) this.log = copy;
+      else this.tabs.set(tab, copy);
+    }
+  }
+
+  private async settleApply(attempt: ApplyAttempt): Promise<{ replayed: boolean }> {
+    const primary = attempt.writes[0];
+    const key = primary.event.idempotencyKey;
+    const first = (this.log ?? []).find((r) => r[6] === key);
+    const ourJson = recordJson(primary.event.record);
+    if (first && (first[7] ?? "") !== ourJson) {
+      const found = this.findLoaded(primary.record.id);
+      // A different writer owns the row. This key did not stick, even though
+      // another attempt of it was logged first. Don't put that attempt back
+      // on top of the writer who won.
+      if (found && found.token && tokenKey(found.token) !== key) {
+        await this.compensate(attempt);
+        throw new VersionConflictError(primary.record.id, primary.ifVersion, found.record);
+      }
+      await this.restoreFirst(attempt, first);
+      return { replayed: true };
+    }
+    for (const w of attempt.writes) {
+      const rows = this.rowsOf(w.record.type);
+      const token = attempt.tokens.get(w.event.idempotencyKey) ?? "";
+      const matches = rows.map((r, i) => ({ r, i })).filter(({ r }) => r[0] === w.record.id);
+      if (!matches.length) {
+        await this.compensate(attempt);
+        throw new VersionConflictError(w.record.id, w.ifVersion, null);
+      }
+      const got = cellToken(w.record.type, matches[0].r);
+      if (got === token || tokenKey(got) === w.event.idempotencyKey) continue;
+      await this.compensate(attempt);
+      throw new VersionConflictError(w.record.id, w.ifVersion, rowToRecord(w.record.type, matches[0].r));
+    }
+    await this.alignWon(attempt);
+    return { replayed: false };
+  }
+
+  private async settleRemove(attempt: RemoveAttempt): Promise<{ replayed: boolean }> {
+    const { id, ifVersion, event, type } = attempt;
+    const still = (this.rowsOf(type)).find((r) => r[0] === id);
+    const first = (this.log ?? []).find((r) => r[6] === event.idempotencyKey);
+    const ourJson = recordJson(event.record);
+    if (first && (first[7] ?? "") !== ourJson && (!still || tokenKey(cellToken(type, still)) === event.idempotencyKey)) {
+      await this.trimExtras([event.idempotencyKey]);
+      return { replayed: true };
+    }
+    if (still) {
+      await this.dropAttempt(event.idempotencyKey);
+      throw new VersionConflictError(id, ifVersion, rowToRecord(type, still));
+    }
+    await this.trimExtras([event.idempotencyKey]);
+    return { replayed: false };
+  }
+
+  private settleManifest(attempt: ManifestAttempt): void {
+    const row = (this.tabs?.get(TABS.manifest) ?? []).find((r) => r[0] === "manifest");
+    if (row?.[2] === attempt.token) return;
+    throw new VersionConflictError("manifest", attempt.expected, null);
+  }
+
+  /** Put back rows from this batch that we still own, and drop the log lines that over-claim. */
+  private async compensate(attempt: ApplyAttempt): Promise<void> {
+    const changes: RowWrite[] = [];
+    for (const w of attempt.writes) {
+      const type = w.record.type;
+      const tab = TABS[type];
+      const token = attempt.tokens.get(w.event.idempotencyKey) ?? "";
+      const rows = this.rowsOf(type);
+      const owned = rows.map((r, i) => ({ r, i })).filter(({ r }) => cellToken(type, r) === token);
+      const prev = attempt.previous.get(w.record.id) ?? null;
+      if (prev) {
+        if (owned.length) changes.push({ kind: "update", tab, index: owned[0].i, row: prev });
+      } else {
+        for (const o of [...owned].sort((a, b) => b.i - a.i)) changes.push({ kind: "delete", tab, index: o.i });
+      }
+    }
+    for (const index of this.logIndexes((k) => this.attemptKey(attempt, k), false)) {
+      changes.push({ kind: "delete", tab: TABS.log, index });
+    }
+    if (changes.length) await this.commit(changes);
+  }
+
+  /**
+   * This attempt lost an idempotency race to an earlier one with the same key.
+   * Put that attempt's record back when the row still carries this key, drop
+   * our extra copies, and leave a different writer's row alone.
+   */
+  private async restoreFirst(attempt: ApplyAttempt, first: string[]): Promise<void> {
+    const changes: RowWrite[] = [];
+    const token = first[8] ?? "";
+    const record = first[7] ? (JSON.parse(first[7]) as ContextRecord) : undefined;
+    if (record && token) {
+      const tab = TABS[record.type];
+      const rows = this.rowsOf(record.type);
+      const index = rows.findIndex((r) => r[0] === record.id);
+      if (index >= 0 && tokenKey(cellToken(record.type, rows[index])) === tokenKey(token)) {
+        const want = stampToken(record.type, recordToRow(record), token);
+        if (!cellsEqual(rows[index], want)) changes.push({ kind: "update", tab, index, row: want });
+      }
+    }
+    for (const w of attempt.writes) {
+      const type = w.record.type;
+      const our = attempt.tokens.get(w.event.idempotencyKey) ?? "";
+      const rows = this.rowsOf(type);
+      const owned = rows.map((r, i) => ({ r, i })).filter(({ r }) => cellToken(type, r) === our && r[0] === w.record.id);
+      for (const o of owned.sort((a, b) => b.i - a.i)) {
+        if (record && o.i === rows.findIndex((r) => r[0] === record.id) && our !== token) {
+          // The canonical row is updated above; deleting it would race that update.
+          continue;
+        }
+        if (our === token) continue;
+        changes.push({ kind: "delete", tab: TABS[type], index: o.i });
+      }
+    }
+    for (const index of this.logIndexes((k) => this.attemptKey(attempt, k), true)) {
+      changes.push({ kind: "delete", tab: TABS.log, index });
+    }
+    if (changes.length) await this.commit(changes);
+  }
+
+  /** A same-key retry overwrote our row. Put our record back; it is the first log line. */
+  private async alignWon(attempt: ApplyAttempt): Promise<void> {
+    const changes: RowWrite[] = [];
+    for (const w of attempt.writes) {
+      const type = w.record.type;
+      const token = attempt.tokens.get(w.event.idempotencyKey) ?? "";
+      const rows = this.rowsOf(type);
+      const index = rows.findIndex((r) => r[0] === w.record.id);
+      if (index < 0) continue;
+      const got = cellToken(type, rows[index]);
+      if (got === token || tokenKey(got) !== w.event.idempotencyKey) continue;
+      changes.push({ kind: "update", tab: TABS[type], index, row: stampToken(type, recordToRow(w.record), token) });
+    }
+    for (const index of this.logIndexes((k) => this.attemptKey(attempt, k), true)) {
+      changes.push({ kind: "delete", tab: TABS.log, index });
+    }
+    if (changes.length) await this.commit(changes);
+  }
+
+  private async trimExtras(keys: string[]): Promise<void> {
+    const wanted = new Set(keys);
+    const indexes = this.logIndexes((k) => wanted.has(k), true);
+    if (indexes.length) await this.commit(indexes.map((index) => ({ kind: "delete" as const, tab: TABS.log, index })));
+  }
+
+  private async dropAttempt(key: string): Promise<void> {
+    // Re-read so a log row appended by the other writer is in the index we delete.
+    this.adopt(await this.client.read([TABS.log]));
+    const fresh = this.logIndexes((k) => k === key || k.startsWith(`${key}:`), false);
+    if (fresh.length) await this.commit(fresh.map((index) => ({ kind: "delete" as const, tab: TABS.log, index })));
+  }
+
+  private attemptKey(attempt: ApplyAttempt, key: string): boolean {
+    if (attempt.tokens.has(key)) return true;
+    const primary = attempt.writes[0].event.idempotencyKey;
+    return key === primary || key.startsWith(`${primary}:`);
+  }
+
+  private rowsOf(type: RecordType): string[][] {
+    return this.tabs?.get(TABS[type]) ?? [];
+  }
+
+  /** Indexes of log rows `match` accepts. `keepFirst` leaves the earliest row of each key. Highest index first. */
+  private logIndexes(match: (key: string) => boolean, keepFirst: boolean): number[] {
+    const seen = new Set<string>();
+    const drop: number[] = [];
+    (this.log ?? []).forEach((r, i) => {
+      const k = r[6] ?? "";
+      if (!k || !match(k)) return;
+      if (keepFirst && !seen.has(k)) {
+        seen.add(k);
+        return;
+      }
+      drop.push(i);
+    });
+    return drop.sort((a, b) => b - a);
   }
 }
 
@@ -849,8 +1239,17 @@ export class FakeSheetsClient implements SheetsClient {
     this.calls.addTabs++;
     for (const t of tabs) this.data.set(t.name, [[...t.headers]]);
   }
+  /**
+   * Test hooks. `beforeWrite` runs before the grid changes; `afterWrite` runs
+   * after, and write() does not resolve until it does. A hook that calls back
+   * into the adapter should ignore the writes it causes, or this deadlocks.
+   */
+  beforeWrite?: (changes: RowWrite[]) => Promise<void>;
+  afterWrite?: (changes: RowWrite[]) => Promise<void>;
+
   async write(changes: RowWrite[]): Promise<void> {
     this.calls.write++;
+    if (this.beforeWrite) await this.beforeWrite(changes);
     for (const c of changes) if (!this.data.has(c.tab)) throw new Error(`No tab ${c.tab}`);
     for (const c of changes) {
       const t = this.data.get(c.tab)!;
@@ -858,5 +1257,6 @@ export class FakeSheetsClient implements SheetsClient {
       else if (c.kind === "update") t[c.index + 1] = [...c.row];
       else t.splice(c.index + 1, 1);
     }
+    if (this.afterWrite) await this.afterWrite(changes);
   }
 }
