@@ -7,9 +7,25 @@ This SDK is the open engine behind Satchel:
 - the portable context format and the rules every writer follows,
 - storage adapters for Google Sheets, Postgres (Supabase and Neon work) and a GitHub repository, plus an in-memory one,
 - a conformance suite for writing your own adapter,
-- a stateless MCP server and an [A2A](https://a2a-protocol.org) endpoint, so you can self-host the whole thing.
+- a stateless MCP server and an [A2A](https://a2a-protocol.org) endpoint, so you can self-host those.
 
-The hosted Satchel app (sign-in, setup app) is built on this SDK.
+The hosted app at [https://satchel-orcin.vercel.app](https://satchel-orcin.vercel.app) is built on this SDK. It adds what this repository does not ship: one-URL OAuth sign-in, the browser setup, and the manage hub.
+
+## Self-host, or use the hosted app
+
+**Self-hosting** [`examples/vercel`](examples/vercel) gives you:
+
+- MCP (`/api/mcp`) and A2A (`/api/a2a`, Agent Card at `/.well-known/agent-card.json`), plus storage change notifications
+- the storage adapters: Google Sheets, Postgres, a GitHub repository, and an in-memory one for tests
+- a pasted `sat1_` key, sent as `Authorization: Bearer <key>` or as the last segment of the MCP or A2A URL (`/api/mcp/sat1_…`)
+
+**Hosted only**, at [https://satchel-orcin.vercel.app](https://satchel-orcin.vercel.app):
+
+- one-URL OAuth sign-in, so an assistant connects with the MCP URL alone and the person signs in in the browser
+- the browser setup (`/api/connect`)
+- the manage hub, **Your Satchel** (`/api/connect/manage`)
+
+`examples/vercel` does not implement those. A 401 from the self-hosted MCP endpoint may name an OAuth metadata URL; nothing in the example serves it. Use a pasted key. Details: [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
 
 ## Install
 
@@ -67,11 +83,13 @@ await migrate(satchel.storage, new PostgresAdapter({ connection: process.env.DAT
 | `src/server/` | The MCP server: tools, request handler, sealed credentials, shared spaces, moving a Satchel from Sheets to Postgres, storage change notifications (`watch.ts`) |
 | `src/a2a/` | A2A: Agent Card, JSON-RPC endpoint, and wake-ups |
 | `src/testing/conformance.ts` | The suite any adapter must pass |
-| `examples/vercel/` | A ready-to-deploy self-hosted server |
+| `examples/vercel/` | Self-hosted MCP and A2A. Paste a `sat1_` key. No OAuth sign-in, browser setup, or manage hub |
 
 ## Self-host the server
 
-The MCP server is one stateless serverless function. It keeps nothing between requests: each agent's credential (`sat1_…`) is sealed with your `SATCHEL_SECRET` and holds the agent's name and the user's storage location. See [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md).
+Copy [`examples/vercel`](examples/vercel) into a repository of your own and deploy that. Do not deploy this SDK repository as the server: it is the library the example depends on.
+
+The MCP server is one stateless serverless function. It keeps nothing between requests: each agent's credential (`sat1_…`) is sealed with your `SATCHEL_SECRET` and holds the agent's name and the user's storage location. Connect with that pasted key, or with `Authorization: Bearer`. See [docs/SELF-HOSTING.md](docs/SELF-HOSTING.md). One-URL sign-in and Your Satchel are the [hosted app](https://satchel-orcin.vercel.app).
 
 MCP tools: `satchel_handoff`, `satchel_recall`, `satchel_list`, `satchel_get`, `satchel_write`, `satchel_capture`, `satchel_forget`, `satchel_conflicts`, `satchel_send_message`, `satchel_inbox`, `satchel_mark_read`, `satchel_wake_setup` and `satchel_spaces`. Agents can't delete, can't read private records, and can't confirm anything without the user's word or evidence. More: [docs/A2A.md](docs/A2A.md), [docs/SHARED-SPACES.md](docs/SHARED-SPACES.md).
 
