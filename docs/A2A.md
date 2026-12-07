@@ -86,7 +86,7 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 
 `satchel_wake_setup` also sends a test wake-up when an endpoint is added, and has `show`, `remove` and `test` actions.
 
-**Shared spaces.** Each space keeps its own endpoints, in that space's manifest, under the agent's name there (`memberId/agent`). A message in a shared space wakes only endpoints registered in that space, so one person's endpoints never land in another person's storage by accident. Pass `space` to `satchel_wake_setup`, or `"*"` to add or remove an endpoint in every space at once. The sender's delivery note names recipients by member ("Alex's muse").
+**Shared spaces.** Each space keeps its own endpoints, in that space's manifest, under the agent's name there (`memberId/agent`). A message in a shared space wakes only endpoints registered in that space, so one person's endpoints never land in another person's storage by accident. Pass `space` to `satchel_wake_setup`, or `"*"` to add or remove an endpoint in every space at once. The sender's delivery note names recipients by member ("Riley's muse").
 
 ### Messages written straight into storage
 
@@ -122,6 +122,6 @@ The standing profile and `satchel_recall` are MCP tools, and the same profile is
 ## What isn't built yet
 
 - GitHub storage has no change notification.
-- Waking the person: messages to `"user"` wait for the Satchel app. Phone notifications come with the app.
+- Waking the person: messages to `"user"` are saved for them. The hosted app does not list those messages yet, and there are no phone notifications.
 - The A2A endpoint (`/api/a2a`) reads and writes the user's private Satchel only. Shared spaces are reached through MCP.
 - Agent Card signing, the HTTP+JSON and gRPC bindings, and streaming.

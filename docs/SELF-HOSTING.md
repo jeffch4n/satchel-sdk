@@ -1,11 +1,15 @@
 # Self-hosting Satchel
 
-You can run your own Satchel server instead of the hosted one. Your agents then talk only to your server, and your server talks only to your own Sheet or Postgres. It takes about 15 minutes.
+You can run your own Satchel server instead of the hosted app at [https://satchel-orcin.vercel.app](https://satchel-orcin.vercel.app). Your agents then talk only to your server, and your server talks only to storage you own: a Google Sheet, Postgres, or a GitHub repository.
+
+What you get from [`examples/vercel`](../examples/vercel) is MCP, A2A, and storage change notifications. Each agent connects with a pasted `sat1_` key: `Authorization: Bearer <key>`, or the key as the last segment of the URL (`/api/mcp/sat1_…`, `/api/a2a/sat1_…`). One-URL OAuth sign-in, the browser setup (`/api/connect`), and the manage hub (**Your Satchel**, `/api/connect/manage`) are hosted-only. They are not in this example. A 401 may name an OAuth metadata URL; the example does not serve it.
 
 ## 1. Deploy the server
 
+Deploy a copy of the example, not this SDK repository. This repository is the library the example depends on (`@jeffch4n/satchel-sdk`).
+
 1. Copy [`examples/vercel/`](../examples/vercel) into a new repository of your own.
-2. Import it in [Vercel](https://vercel.com/new). Leave the framework as **Other**.
+2. Import that repository in [Vercel](https://vercel.com/new). Leave the framework as **Other**.
 3. Add environment variables:
    - `SATCHEL_SECRET` (mark it **Sensitive**): a random passphrase of at least 32 characters, or 32 bytes in base64. If it leaks, replace it: every connector stops working and you mint new ones.
    - `SATCHEL_URL`: the deployment's production URL.
@@ -23,6 +27,20 @@ Any host that runs Web-standard `Request`/`Response` handlers works too: call `h
 SATCHEL_SECRET=... npx tsx scripts/mint.ts muse postgres "postgres://user:password@host/db"
 ```
 
+**GitHub.** A repository you own, stored as Markdown through the Contents API. No extra server variable: the token is inside the credential. `scripts/mint.ts` mints Postgres and Google Sheets connectors only. Create the store and seal a key from a clone of this SDK:
+
+```ts
+import { GitHubAdapter, GitHubFetchClient, Satchel, parseKey, sealCredential } from "@jeffch4n/satchel-sdk";
+
+const storage = { kind: "github" as const, owner: "octocat", repo: "my-satchel", token: process.env.GITHUB_TOKEN! };
+const satchel = new Satchel(new GitHubAdapter(new GitHubFetchClient(storage)));
+await satchel.init();
+await satchel.grant({ agent: "muse", read: ["preference", "thread", "memory", "message"], write: ["thread", "message"] });
+console.log(sealCredential({ v: 1, agent: "muse", storage, iat: new Date().toISOString() }, parseKey(process.env.SATCHEL_SECRET)));
+```
+
+Use a fine-grained personal access token with Contents read and write on that one repo. Optional fields on the same target are `branch` and `prefix` (a subfolder). The hosted setup page does this in the browser. GitHub has no change notification; see [A2A.md](A2A.md#what-isnt-built-yet).
+
 **Google Sheets.** Create a Google OAuth client:
 
 1. In [Google Cloud Console](https://console.cloud.google.com/), create a project and enable the **Google Sheets API**, and the **Google Drive API** if you want messages written straight into the sheet to wake agents.
@@ -35,7 +53,7 @@ Each connector is a secret: treat it like a password and never commit it.
 
 ## 3. Add Satchel to your agents
 
-Give each agent its remote MCP URL `<SATCHEL_URL>/api/mcp` and the header `Authorization: Bearer <connector>`. For clients that only take a URL, use `<SATCHEL_URL>/api/mcp/<connector>`. Agents without MCP can be handed context with `satchel_handoff` text pasted from another agent.
+Give each agent its remote MCP URL `<SATCHEL_URL>/api/mcp` and the header `Authorization: Bearer <connector>`. For clients that only take a URL, use `<SATCHEL_URL>/api/mcp/<connector>`. That pasted `sat1_` key is how a self-hosted server authenticates. The hosted app is what lets an assistant connect with the URL alone. Agents without MCP can be handed context with `satchel_handoff` text pasted from another agent.
 
 ## Shared spaces and moving to Postgres
 
