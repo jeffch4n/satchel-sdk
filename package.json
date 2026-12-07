@@ -1,6 +1,6 @@
 {
   "name": "@jeffch4n/satchel-sdk",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Satchel SDK: user-owned context (preferences, memories, threads, messages) that syncs across always-on agents, with Google Sheets and Postgres storage, an MCP server and A2A",
   "license": "Apache-2.0",
   "repository": { "type": "git", "url": "git+https://github.com/jeffch4n/satchel-sdk.git" },
@@ -13,10 +13,12 @@
     "./testing": { "types": "./dist/testing/conformance.d.ts", "default": "./dist/testing/conformance.js" },
     "./package.json": "./package.json"
   },
-  "files": ["dist", "src", "LICENSE", "README.md"],
+  "files": ["dist", "README.md", "LICENSE"],
+  "publishConfig": { "access": "public" },
   "engines": { "node": ">=20" },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepublishOnly": "npm run build",
     "prepare": "npm run build",
     "typecheck": "tsc -p tsconfig.json",
     "test": "vitest run"

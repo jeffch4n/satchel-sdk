@@ -1,0 +1,27 @@
+# Changelog
+
+Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` tag is taken from the matching section below.
+
+## 0.2.0 - 2026-12-07
+
+### Added
+
+- A space's owner can delete it for everyone. `Satchel.deleteShared` clears members and grants and sets `space.deletedAt`. `deleteSpace` removes the storage (the Sheet goes to Drive trash, the Postgres schema and member logins are dropped, the GitHub repo is emptied) and unlinks the space. Members' Satchels drop a deleted space on their next call, `joinSpace` refuses one, and leaving still works when the space cannot be reached. `scripts/space.ts` accepts `delete`.
+- Storage-change notifications. A Google Drive watch on a Satchel sheet, or a `pg_net` trigger in Postgres, calls `/api/hooks/sath1_…` and wakes recipients of messages that no Satchel server has woken yet (`wokenAt`). Channel state lives in the store's manifest. Drive channels renew lazily on agent calls and on notifications, so the server stays stateless.
+
+### Changed
+
+- Storage failures from the MCP handler include a short, secret-free reason and a category (`storage_auth`, `storage_unreachable`, `storage_not_found`, `storage_private_address`) instead of a bare "Internal error".
+
+### Security
+
+- Hosted servers refuse private database addresses. A Postgres URL supplied by a user is checked when the socket connects, and the connection is refused for private, local, and metadata addresses and for Unix sockets. Self-hosters can opt out with `SATCHEL_ALLOW_PRIVATE_DATABASES=1`. `checkPostgresUrl` accepts `publicOnly` for the same check before connecting.
+
+### Fixed
+
+- Any Google Drive refusal while registering a change notification (an HTTP 4xx other than 429) is treated as unavailable, so Satchel does not retry it on every request. It tries again a day later. Previously only HTTP 403 was treated this way.
+- Install instructions and the A2A extension URI point at this public SDK. The app repository is private, so links no longer target `jeffch4n/satchel`. Install from npm, or pin a tagged release from git with `#v0.2.0`.
+
+## 0.1.0 - 2026-12-05
+
+Initial public release, extracted from jeffch4n/satchel: the portable context format, Google Sheets, Postgres, GitHub, and in-memory adapters, the conformance suite, the stateless MCP server, and A2A.
