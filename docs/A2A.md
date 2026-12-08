@@ -52,7 +52,7 @@ Also supported: `GetTask`, `ListTasks` (filters by `contextId`, `status`, `statu
 
 ## Capturing facts
 
-`satchel/capture` is a Satchel extension (the same method name on 1.0 and 0.3). It is not an A2A task: it does not store a message or wake anyone. It reads `params.text` and saves a few **suggested** records in the user's private Satchel, the same way MCP `satchel_capture` does. Nothing is marked confirmed. Each record keeps a short quote of the source text, and facts already saved are skipped.
+`satchel/capture` is a Satchel extension (the same method name on 1.0 and 0.3). It is not an A2A task: it does not store a message or wake anyone. It reads `params.text` and saves a few **suggested** records in the user's private Satchel, the same way MCP `satchel_capture` does. Nothing is marked confirmed. Each record keeps a short quote of the source text, and facts already saved are skipped. If no rule matches most of a short statement, the user's words are kept verbatim as one suggestion; optional `params.title` and `params.type` (`preference` or `memory`) name it.
 
 ```json
 {

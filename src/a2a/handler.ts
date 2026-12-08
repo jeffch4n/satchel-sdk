@@ -291,7 +291,8 @@ async function send(p: Params, ctx: Ctx): Promise<unknown> {
 async function captureOp(p: Params, ctx: Ctx): Promise<unknown> {
   const text = str(p.text);
   if (!text) throw new RpcError(E.invalidParams, "text is required");
-  const result = await captureFacts(ctx.satchel, { text }, { agent: ctx.agent, idempotencyKey: str(p.idempotencyKey) });
+  const type = p.type === "preference" || p.type === "memory" ? p.type : undefined;
+  const result = await captureFacts(ctx.satchel, { text, title: str(p.title), type }, { agent: ctx.agent, idempotencyKey: str(p.idempotencyKey) });
   return captureSummary(result);
 }
 
