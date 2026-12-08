@@ -4,6 +4,11 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ## Unreleased
 
+### Performance
+
+- A Google Sheets write tool call takes 2 reads instead of 3. The MCP handler tells the adapter a write is coming (`StorageAdapter.expectWrites`, optional), and the Sheets adapter then reads the Log in the same request as the records.
+- The MCP handler keeps Postgres pools between requests on a warm instance (`sharedPostgresPool`, at most 50, idle connections close after 30 seconds), so a call no longer pays a new connection and TLS handshake. `depsFromEnv(env, { onPostgresPool })` lets a host attach each pool, for example to Vercel's `attachDatabasePool`.
+
 ### Fixed
 
 - Google Sheets reads a version-checked write back. If another writer owns the row, the loser gets `VersionConflictError` (the same error as Postgres) and that write is not kept. A retry of a key that landed is still a replay. One window remains: a write that lands after the other writer has already read its own token back can still overwrite the row. Postgres has no such window.

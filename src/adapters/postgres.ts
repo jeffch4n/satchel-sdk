@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import pg from "pg";
 import {
   ChangeFeedUnavailableError,
@@ -26,6 +27,62 @@ export interface PostgresOptions {
    * server. Only applies when `connection` is a string.
    */
   publicOnly?: boolean;
+}
+
+/**
+ * Connection pools a warm server instance keeps between requests, one per
+ * database login. Opening a Postgres connection costs a TCP and TLS handshake
+ * plus authentication, often several hundred milliseconds; reusing one costs
+ * nothing. Memory only, keyed by a hash of the URL, and bounded: the least
+ * recently used pool is closed when the cap is reached.
+ */
+const sharedPools = new Map<string, pg.Pool>();
+const MAX_SHARED_POOLS = 50;
+
+export interface SharedPoolOptions {
+  /** Refuse private, local and metadata addresses (see PostgresOptions.publicOnly). */
+  publicOnly?: boolean;
+  /**
+   * Called once for each new pool, for example with Vercel's
+   * `attachDatabasePool` so idle connections are released before the
+   * instance is suspended.
+   */
+  onCreate?: (pool: pg.Pool) => void;
+}
+
+/**
+ * A pool for this connection string that outlives the request, for servers
+ * that handle many short requests (serverless functions). Pass it as
+ * `connection` and don't end it: the adapter's close() leaves it open.
+ */
+export function sharedPostgresPool(url: string, opts: SharedPoolOptions = {}): pg.Pool {
+  const key = createHash("sha256").update(`${opts.publicOnly ? 1 : 0}|${url}`).digest("base64url");
+  const existing = sharedPools.get(key);
+  if (existing) {
+    // Most recently used goes last, so eviction takes the oldest.
+    sharedPools.delete(key);
+    sharedPools.set(key, existing);
+    return existing;
+  }
+  if (sharedPools.size >= MAX_SHARED_POOLS) {
+    const [oldestKey, oldest] = sharedPools.entries().next().value as [string, pg.Pool];
+    sharedPools.delete(oldestKey);
+    oldest.end().catch(() => undefined);
+  }
+  const pool = new pg.Pool({
+    connectionString: url,
+    max: 2,
+    connectionTimeoutMillis: 5_000,
+    // Long enough to serve an agent's next call, short enough not to pin the database.
+    idleTimeoutMillis: 30_000,
+    allowExitOnIdle: true,
+    ...(opts.publicOnly ? { stream: publicOnlyStream() } : {}),
+  });
+  // A dropped idle connection must not crash the process; the pool replaces it.
+  pool.on("error", () => undefined);
+  sharedPools.set(key, pool);
+  opts.onCreate?.(pool);
+  return pool;
 }
 
 const UNIQUE_VIOLATION = "23505";

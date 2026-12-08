@@ -345,6 +345,8 @@ export class SheetsAdapter implements StorageAdapter {
   private tabs?: Map<string, string[][]>;
   private log?: string[][];
   private loading?: Promise<void>;
+  /** Set by expectWrites(): read the Log with the first records read. */
+  private logWithRecords = false;
   private batchQueue?: RowWrite[];
   /** Version-checked writes queued by runBatch, confirmed once after the flush. */
   private checks?: Attempt[];
@@ -554,6 +556,15 @@ export class SheetsAdapter implements StorageAdapter {
     }
   }
 
+  /**
+   * A write is coming, and every write checks the Log for its idempotency
+   * key. Read the Log in the same request as the records instead of a
+   * second one. Only worth it with the request cache, where that read is kept.
+   */
+  expectWrites(): void {
+    if (this.opts.cache) this.logWithRecords = true;
+  }
+
   /** Drop the request cache so the next call re-reads the sheet (used on conflict retries). */
   invalidateCache(): void {
     this.tabs = undefined;
@@ -588,6 +599,7 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   private async read(records: boolean, log: boolean): Promise<void> {
+    if (records && this.logWithRecords) log = true;
     const wanted = [
       ...(records && !this.tabs ? [TABS.manifest, ...RECORD_TABS] : []),
       ...(log && !this.log ? [TABS.log] : []),

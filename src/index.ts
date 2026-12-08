@@ -17,7 +17,7 @@ export * from "./server/watch.js";
 export { PRIVATE_SPACE, type SpaceHandle } from "./server/tools.js";
 export { buildMcpServer } from "./server/tools.js";
 export { MemoryAdapter } from "./adapters/memory.js";
-export { PostgresAdapter, type PostgresOptions } from "./adapters/postgres.js";
+export { PostgresAdapter, sharedPostgresPool, type PostgresOptions, type SharedPoolOptions } from "./adapters/postgres.js";
 export {
   GitHubAdapter,
   GitHubFetchClient,
