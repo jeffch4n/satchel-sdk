@@ -268,3 +268,115 @@ describe("deterministic capture", () => {
     expect(text).not.toContain("Captured:");
   });
 });
+
+describe("capture keeps stated preferences on the first call", () => {
+  const CRITERIA_INLINE =
+    "Here are my job search criteria: only top-tier tech companies, or startups paying more than $300K. Remote or hybrid in Boston. No Initech.";
+  const CRITERIA_BULLETS = ["Job search criteria:", "- Top-tier tech or a startup paying over $300K", "- Remote or hybrid in Boston", "- No Initech"].join("\n");
+
+  it("turns a labelled criteria list into one preference with every item", async () => {
+    for (const text of [CRITERIA_INLINE, CRITERIA_BULLETS]) {
+      const satchel = await fresh();
+      const result = await captureFacts(satchel, { text }, { agent: USER, ...NO_LLM });
+      const suggested = result.items.filter((item) => item.status === "suggested");
+      expect(suggested).toHaveLength(1);
+      const record = suggested[0].status === "suggested" ? suggested[0].record : undefined;
+      expect(record?.type).toBe("preference");
+      expect(record?.title).toBe("Job search criteria");
+      expect(record?.status).toBe("suggested");
+      expect(record?.body).toMatch(/\$300K/);
+      expect(record?.body).toMatch(/Remote or hybrid in Boston/);
+      expect(record?.body).toMatch(/No Initech/);
+      expect(isCaptureSuggestion(record!)).toBe(true);
+    }
+  });
+
+  it("keeps the rest of the sentence with an interest statement", () => {
+    const text =
+      "For the job search I'm only interested in top-tier companies or startups over $300K, remote or hybrid in Boston, and nothing at Initech.";
+    const facts = extractDeterministic(text);
+    expect(facts).toHaveLength(1);
+    expect(facts[0].type).toBe("preference");
+    expect(facts[0].title).toMatch(/^Job search: only interested in top-tier companies/);
+    expect(facts[0].detail).toContain("nothing at Initech");
+  });
+
+  it("captures standing instructions", () => {
+    const titlesOf = (text: string) => extractDeterministic(text).map((fact) => [fact.type, fact.title]);
+    expect(titlesOf("From now on, keep replies short and skip the pleasantries.")).toEqual([
+      ["preference", "Keep replies short and skip the pleasantries"],
+    ]);
+    expect(titlesOf("Always book refundable fares.")).toEqual([["preference", "Always book refundable fares"]]);
+    expect(titlesOf("I only fly nonstop.")).toEqual([["preference", "Only fly nonstop"]]);
+    expect(titlesOf("I'm not interested in contract roles.")).toEqual([["preference", "Not interested in contract roles"]]);
+    expect(titlesOf("Never schedule calls before 10am.")).toEqual([["preference", "Never schedule calls before 10am"]]);
+  });
+
+  it("keeps the user's words verbatim when no rule matches", async () => {
+    const satchel = await fresh();
+    const result = await captureFacts(satchel, { text: "Use metric units for everything." }, { agent: USER, ...NO_LLM });
+    expect(result.items).toHaveLength(1);
+    const item = result.items[0];
+    if (item.status !== "suggested") throw new Error(JSON.stringify(result));
+    expect(item.record.type).toBe("preference");
+    expect(item.record.status).toBe("suggested");
+    expect(item.record.title).toBe("Use metric units for everything");
+    expect(quoteFromBody(item.record.body)).toBe("Use metric units for everything.");
+  });
+
+  it("adds the full statement when the extractor only finds a fragment of it", async () => {
+    const satchel = await fresh();
+    const text =
+      "Top-tier tech or startups paying over $300K. Remote or hybrid in Boston. Nothing at Initech. Filter my recruiter emails against it. Remember that I like jazz.";
+    const result = await captureFacts(satchel, { text, title: "Job search criteria" }, { agent: USER, ...NO_LLM });
+    const records = result.items.flatMap((item) => (item.status === "suggested" ? [item.record] : []));
+    expect(records.map((record) => record.title)).toEqual(["Likes jazz", "Job search criteria"]);
+    const criteria = records[1];
+    expect(criteria.type).toBe("preference");
+    expect(criteria.body).toContain("Remote or hybrid in Boston. Nothing at Initech.");
+    expect(criteria.status).toBe("suggested");
+    expect(JSON.stringify(result)).not.toContain('"confirmed"');
+  });
+
+  it("treats 'I want you to' as a request, and keeps it verbatim instead of a fragment", async () => {
+    expect(extractDeterministic("I want you to filter my recruiter emails against it.")).toEqual([]);
+    const satchel = await fresh();
+    const text = "Startups over $300K only, remote or hybrid. I want you to filter my recruiter emails against it.";
+    const result = await captureFacts(satchel, { text }, { agent: USER, ...NO_LLM });
+    expect(result.items).toHaveLength(1);
+    const item = result.items[0];
+    if (item.status !== "suggested") throw new Error(JSON.stringify(result));
+    expect(item.record.type).toBe("preference");
+    expect(item.record.body).toContain(text);
+  });
+
+  it("does not keep a long conversation or the assistant's words verbatim", async () => {
+    const satchel = await fresh();
+    const chat = ["User: Use metric units for everything.", "Assistant: Sure, I'll switch to imperial."].join("\n");
+    const result = await captureFacts(satchel, { text: chat }, { agent: USER, ...NO_LLM });
+    expect(result.items).toHaveLength(1);
+    const item = result.items[0];
+    if (item.status !== "suggested") throw new Error(JSON.stringify(result));
+    expect(item.record.body).not.toMatch(/imperial/);
+
+    const long = Array.from({ length: 60 }, (_, i) => `Line ${i} of a long meeting transcript with nothing stated.`).join("\n");
+    const none = await captureFacts(satchel, { text: long }, { agent: USER, ...NO_LLM });
+    expect(none.items).toEqual([]);
+  });
+
+  it("falls back to a type the agent may write", async () => {
+    const satchel = await fresh();
+    await satchel.grant({ agent: "muse", read: ["memory"], write: ["memory"] });
+    const result = await captureFacts(satchel, { text: "Use metric units for everything." }, { agent: "muse", ...NO_LLM });
+    expect(result.items[0].status === "suggested" && result.items[0].record.type).toBe("memory");
+  });
+
+  it("does not add a verbatim copy when the facts already cover the statement", async () => {
+    const satchel = await fresh();
+    const result = await captureFacts(satchel, { text: "I prefer aisle seats. I like jazz." }, { agent: USER, ...NO_LLM });
+    expect(result.items.map((item) => (item.status === "suggested" ? item.record.title : item.title))).toEqual([
+      "Prefers aisle seats",
+      "Likes jazz",
+    ]);
+  });
+});

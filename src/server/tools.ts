@@ -423,17 +423,21 @@ export function buildMcpServer(
         "Nothing is marked confirmed. Each suggestion keeps a short quote of the source text. Facts already saved and still current are not written again. " +
         "A forgotten or superseded suggestion can be captured again. " +
         "Writes only to the space you name (the user's own context by default). Private facts are dropped in a shared space and are never copied out of the user's private context. " +
+        "If no rule matches most of a short statement, the user's words are kept verbatim as one suggestion, so one call is enough: do not retry with rephrased text. " +
+        "Pass title (and type) to name that record, such as \"Job search criteria\". " +
         "Pass the same idempotencyKey when retrying.",
       inputSchema: {
         text: z.string().min(1).max(20_000).describe("The conversation or notes to read, preferably the user's own words"),
+        title: z.string().max(80).optional().describe("Short name for the statement if it is kept verbatim, such as \"Job search criteria\""),
+        type: z.enum(["preference", "memory"]).optional().describe("preference for likes, rules and criteria; memory for facts and decisions"),
         space: SPACE,
         idempotencyKey: z.string().optional(),
       },
     },
-    async ({ text, space, idempotencyKey }) => {
+    async ({ text, title, type, space, idempotencyKey }) => {
       try {
         const h = pick(space);
-        const result = await captureFacts(await h.open(), { text }, { agent: h.agent, idempotencyKey });
+        const result = await captureFacts(await h.open(), { text, title, type }, { agent: h.agent, idempotencyKey });
         return json({ ...captureSummary(result), space: h.id });
       } catch (err) {
         return fail((err as Error).message);

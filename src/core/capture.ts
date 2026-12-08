@@ -15,11 +15,20 @@ import { isCurrent, type ContextRecord, type MemoryKind, type RecordType, type S
  *
  * Each record's body ends with `Captured: "…"`, a short quote of the source
  * text. That line is how suggestions are found for confirm or dismiss.
+ *
+ * When the extractor finds nothing, or only a small part of a short statement,
+ * capture also keeps the user's words verbatim as one suggestion, so a stated
+ * preference or decision is never dropped just because no rule matched it.
  */
 
 export const CAPTURE_MAX_CHARS = 20_000;
 export const CAPTURE_MAX_FACTS = 12;
 export const QUOTE_MAX = 180;
+/** Statements up to this length are kept verbatim when the extractor misses most of them. */
+export const VERBATIM_MAX_CHARS = 2_000;
+/** Below this share (about a third) of the user's words covered by extracted quotes, the verbatim record is added. */
+const VERBATIM_COVERAGE = 0.34;
+const DETAIL_MAX = 4_000;
 const CAPTURED_MARK = "Captured: ";
 
 const WRITABLE: readonly RecordType[] = ["preference", "memory", "thread"];
@@ -69,6 +78,14 @@ export interface CaptureResult {
   /** "llm" only when the model endpoint answered. A failure falls back to "rules". */
   extractor: "rules" | "llm";
   items: CaptureItem[];
+}
+
+export interface CaptureInput {
+  text: string;
+  /** Optional short name for the verbatim record, such as "Job search criteria". */
+  title?: string;
+  /** Optional type for the verbatim record. Defaults to a guess from the words. */
+  type?: "preference" | "memory";
 }
 
 export interface CaptureOptions {
@@ -142,7 +159,7 @@ export function captureSummary(result: CaptureResult) {
  */
 export async function captureFacts(
   satchel: Satchel,
-  input: { text: string },
+  input: CaptureInput,
   opts: CaptureOptions,
 ): Promise<CaptureResult> {
   const text = input.text?.trim() ?? "";
@@ -156,7 +173,10 @@ export async function captureFacts(
     throw new AccessDeniedError(opts.agent, "write", "memory");
   }
 
-  const { facts, via } = await runExtractor(text, opts);
+  const { facts: extracted, via } = await runExtractor(text, opts);
+  const facts = [...extracted];
+  const kept = verbatimFact(text, extracted, input, grant?.write);
+  if (kept) facts.push(kept);
   const shared = (await satchel.manifest()).space?.kind === "shared";
   const existing = (await satchel.storage.list()).filter((record) => record.type !== "message" && isCurrent(record));
   const items: CaptureItem[] = [];
@@ -275,15 +295,29 @@ export async function reviewSuggestions(
   return { done, skipped };
 }
 
-/** Clear statements only: preferences, decisions, names, dates, and explicit "remember that". */
+/** Clear statements only: preferences, decisions, names, dates, criteria lists, standing instructions, and explicit "remember that". */
 export function extractDeterministic(text: string): ExtractedFact[] {
   const lines = keepSpeakerLines(text.slice(0, CAPTURE_MAX_CHARS));
-  const { threads, rest } = pullThreads(lines);
-  const facts = [...threads];
-  for (const clause of clauses(rest)) {
-    const fact = matchClause(clause);
-    if (!fact) continue;
-    facts.push(fact);
+  const { threads, rest: afterThreads } = pullThreads(lines);
+  const { lists, rest } = pullLists(afterThreads);
+  const facts = [...threads, ...lists];
+  for (const line of rest) {
+    // Words after a matched clause on the same line that matched nothing
+    // (such as ", and nothing at Initech") stay with that fact as its detail.
+    let current: ExtractedFact | undefined;
+    let trailing = false;
+    for (const clause of clauses([line])) {
+      const fact = matchClause(clause);
+      if (fact) {
+        if (current && trailing) current.detail = lineDetail(line);
+        current = fact;
+        trailing = false;
+        facts.push(fact);
+      } else if (current) {
+        trailing = true;
+      }
+    }
+    if (current && trailing) current.detail = lineDetail(line);
     if (facts.length >= CAPTURE_MAX_FACTS) break;
   }
   return dedupeFacts(facts).slice(0, CAPTURE_MAX_FACTS);
@@ -316,6 +350,8 @@ export async function extractWithLlm(text: string, opts: LlmExtractorOptions): P
             'Each item is {"type":"preference"|"memory"|"thread","title":"short fact","quote":"exact excerpt from the input","sensitivity":"normal"|"private"}. ' +
             'Threads may include "decided", "open", and "next" string arrays or a string. ' +
             "quote must be copied verbatim from the input, at most 180 characters. Skip chatter, questions, and guesses. " +
+            'A list of criteria, requirements or rules is one preference titled by what it is for (such as "Job search criteria"), with every item in "detail". ' +
+            "Standing instructions (from now on, always, never, only) are preferences. " +
             "Mark passwords, passport numbers, and similar secrets as private. At most 12 items. Never mark anything confirmed.",
         },
         { role: "user", content: text.slice(0, CAPTURE_MAX_CHARS) },
@@ -501,8 +537,34 @@ function matchCore(core: string, quote: string): ExtractedFact | null {
   const called = /^(?:i am|i'm)\s+([A-Z][\p{L}'’-]+(?:\s+[A-Z][\p{L}'’-]+){0,2})$/u.exec(core);
   if (called && !/^(?:vegetarian|vegan|pescatarian)$/i.test(called[1])) return memory(`Name is ${called[1]}`, quote);
 
+  const standing =
+    /^(?:(?:and\s+)?(?:from now on|going forward|in (?:the )?future|for future reference|as a rule|by default)\s*,?\s+)(?:please\s+)?(.+)$/i.exec(core);
+  if (standing && !vague(standing[1]) && standing[1].length >= 6) return preference(cap(cleanPiece(standing[1])), quote);
+
+  const imperative = /^(?:please\s+)?(always|never|only|don'?t ever|do not ever)\s+(.+)$/i.exec(core);
+  if (imperative && !vague(imperative[2])) {
+    const lead = /^d/i.test(imperative[1]) ? "Never" : cap(imperative[1].toLowerCase());
+    return preference(`${lead} ${cleanPiece(imperative[2])}`, quote);
+  }
+
+  const interest =
+    /^(?:for (?:the |my |our )?(.{2,40}?),?\s+)?(?:i|we)(?:'m| am|'re| are)\s+(only\s+|not\s+|mostly\s+|mainly\s+)?(interested in|looking for|looking at|open to|considering|targeting|focused on|focusing on)\s+(.+)$/i.exec(
+      core,
+    );
+  if (interest && !vague(interest[4])) {
+    const scope = interest[1] ? `${cap(interest[1].trim())}: ` : "";
+    const qualifier = (interest[2] ?? "").trim().toLowerCase();
+    const verb = interest[3].toLowerCase();
+    const head = qualifier === "not" ? `not ${verb}` : qualifier ? `${qualifier} ${verb}` : verb;
+    return preference(`${scope}${scope ? head : cap(head)} ${cleanPiece(interest[4])}`, quote);
+  }
+
+  const onlyWant = /^(?:i|we)\s+only\s+(want|need|take|consider|accept|use|eat|drink|fly|book)\s+(.+)$/i.exec(core);
+  if (onlyWant && !vague(onlyWant[2])) return preference(`Only ${onlyWant[1].toLowerCase()} ${cleanPiece(onlyWant[2])}`, quote);
+
   const likes = /^(?:i|we)\s+(?:really\s+)?(?:(?:do not|don't)\s+)?(prefer|like|love|hate|dislike|want|need)\s+(.+)$/i.exec(core);
-  if (likes && !vague(likes[2])) {
+  // "I want you to …" is a request for this task, not a fact about the user.
+  if (likes && !vague(likes[2]) && !/^(?:you|u)\s+to\b/i.test(likes[2])) {
     const verb = likes[1].toLowerCase();
     const negative = /^(?:i|we)\s+(?:really\s+)?(?:do not|don't)\s+/i.test(core);
     return preference(`${stance(verb, negative)} ${cleanPiece(likes[2])}`, quote);
@@ -540,12 +602,12 @@ function matchCore(core: string, quote: string): ExtractedFact | null {
     return memory(`${cleanPiece(dated[1])} is ${cleanPiece(dated[2])}`, quote);
   }
 
-  const mine = /^my ([a-z][a-z\s]{0,40}?) is ([a-z0-9$][^,\n]{0,80})/i.exec(core);
+  const mine = /^my ([a-z][a-z\s-]{0,40}?) (?:is|are) ([a-z0-9$][^,\n]{0,80})/i.exec(core);
   if (mine) {
     const subject = mine[1].trim().toLowerCase();
     if (!SKIP_SUBJECT.has(subject) && subject.split(/\s+/).length <= 4 && !vague(mine[2])) {
-      const title = `${cap(mine[1].trim())} is ${cleanPiece(mine[2])}`;
-      const type = /favorite|preference/.test(subject) ? "preference" : "memory";
+      const title = `${cap(mine[1].trim())} ${/^my [\s\S]*? are /i.test(core) ? "are" : "is"} ${cleanPiece(mine[2])}`;
+      const type = LIST_WORD.test(subject) || /favorite|preference/.test(subject) ? "preference" : "memory";
       return type === "preference" ? preference(title, quote) : memory(title, quote);
     }
   }
@@ -554,6 +616,121 @@ function matchCore(core: string, quote: string): ExtractedFact | null {
   if (theIs && textLooksPrivate(core)) return memory(`${cap(theIs[1].trim())} is ${cleanPiece(theIs[2])}`, quote);
 
   return null;
+}
+
+const LIST_WORD =
+  /\b(?:criteria|criterion|requirements?|preferences|rules|must[- ]haves|nice[- ]to[- ]haves|deal[- ]?breakers|non[- ]negotiables|priorities|constraints|wish ?list|guidelines|standards|filters?|checklist)\b/i;
+const LIST_LEAD = /^(?:(?:ok(?:ay)?|so|fyi|note)[,:]?\s+)?(?:here(?:'s| is| are)\s+|these are\s+|this is\s+)?(?:my|our|the)?\s*/i;
+const BULLET = /^(?:[-*•‣–]|\d{1,2}[.)])\s+/;
+
+/**
+ * A labelled list such as "Job search criteria: …" or a header line followed by
+ * bullets becomes one preference, with every item kept in the body.
+ */
+function pullLists(lines: string[]): { lists: ExtractedFact[]; rest: string[] } {
+  const lists: ExtractedFact[] = [];
+  const rest: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const header = /^([^:]{3,80}?)\s*:\s*(.*)$/.exec(line.replace(BULLET, ""));
+    const label = header ? header[1].replace(LIST_LEAD, "").trim() : "";
+    if (!header || !LIST_WORD.test(label) || label.split(/\s+/).length > 8 || /\?$/.test(label)) {
+      rest.push(line);
+      continue;
+    }
+    const items: string[] = [];
+    const quotes = [line];
+    const inline = header[2].trim();
+    if (inline) items.push(...splitItems(inline));
+    while (i + 1 < lines.length && (BULLET.test(lines[i + 1]) || (!inline && items.length === 0 && lines[i + 1].length <= 200))) {
+      i += 1;
+      quotes.push(lines[i]);
+      const item = lines[i].replace(BULLET, "").trim();
+      if (item) items.push(item);
+    }
+    if (!items.length) {
+      rest.push(...quotes);
+      continue;
+    }
+    const detail = items.map((item) => `- ${item.replace(/[.;\s]+$/, "")}`).join("\n").slice(0, DETAIL_MAX);
+    const quote = quotes.join(" ");
+    lists.push({
+      type: "preference",
+      title: cleanTitle(label),
+      quote,
+      detail,
+      sensitivity: textLooksPrivate(quote) ? "private" : "normal",
+    });
+  }
+  return { lists, rest };
+}
+
+function lineDetail(line: string): string {
+  return line.replace(/^[-*•]\s+/, "").trim().slice(0, DETAIL_MAX);
+}
+
+function splitItems(text: string): string[] {
+  return text
+    .split(/(?<=[.!])\s+|\s*;\s*/)
+    .map((item) => item.trim())
+    .filter((item) => item.length > 1);
+}
+
+/**
+ * The user's own words, kept as one suggestion when the extractor found nothing
+ * or covered too little of a short statement. Long conversations are not kept
+ * verbatim; only what the user said is, never an assistant's lines.
+ */
+export function verbatimFact(
+  text: string,
+  extracted: ExtractedFact[],
+  hint: { title?: string; type?: "preference" | "memory" } = {},
+  writable?: readonly RecordType[],
+): ExtractedFact | undefined {
+  const lines = keepSpeakerLines(text);
+  const words = lines.join("\n").trim();
+  const flat = words.replace(/\s+/g, " ");
+  if (flat.length < 12 || flat.length > VERBATIM_MAX_CHARS) return undefined;
+  if (!/[a-z]{3,}/i.test(flat) || /^[^.!]*\?\s*$/.test(flat)) return undefined;
+  const covered = extracted.reduce((sum, fact) => {
+    const detail = fact.detail?.replace(/\s+/g, " ").trim();
+    if (detail && flat.includes(detail)) return sum + Math.max(detail.length, fact.quote.length);
+    return sum + (flat.includes(fact.quote.replace(/…$/, "")) ? fact.quote.length : 0);
+  }, 0);
+  if (extracted.length && covered / flat.length >= VERBATIM_COVERAGE) return undefined;
+
+  const allowed = (type: "preference" | "memory") => !writable || writable.includes(type);
+  let type: "preference" | "memory" = hint.type ?? (PREFERENCE_CUE.test(flat) || IMPERATIVE.test(flat) ? "preference" : "memory");
+  if (!allowed(type)) type = type === "preference" ? "memory" : "preference";
+  if (!allowed(type)) return undefined;
+
+  const title = cleanTitle(hint.title?.trim() || verbatimTitle(lines[0] ?? flat));
+  if (!title) return undefined;
+  const firstLine = (lines.find((line) => line.replace(/\s+/g, " ").trim().length >= 6) ?? flat).trim();
+  const fact: ExtractedFact = {
+    type,
+    title,
+    quote: firstLine,
+    sensitivity: textLooksPrivate(flat) ? "private" : "normal",
+    ...(type === "memory" ? { kind: "semantic" as const } : {}),
+  };
+  if (flat.length > Math.min(firstLine.length, QUOTE_MAX)) fact.detail = words.slice(0, DETAIL_MAX);
+  return fact;
+}
+
+const PREFERENCE_CUE =
+  /\b(?:prefer|like|love|hate|dislike|want|need|only|never|always|avoid|don'?t|do not|no more|criteria|requirements?|must|rather|from now on|going forward|interested|looking for|open to|instead of)\b/i;
+
+const IMPERATIVE =
+  /^(?:please\s+)?(?:use|keep|call|book|reply|respond|write|answer|send|skip|stop|avoid|default to|stick to|filter|ignore|remind|show|give|treat|assume)\b/i;
+
+function verbatimTitle(line: string): string {
+  const flat = line.replace(/\s+/g, " ").trim();
+  const labelled = /^([^:]{3,60}?)\s*:\s*\S/.exec(flat);
+  if (labelled) return labelled[1].replace(LIST_LEAD, "");
+  const first = flat.split(/(?<=[.!?])\s+/)[0] ?? flat;
+  const words = first.replace(/[.!?]+$/, "").split(/\s+/);
+  return words.length > 10 ? `${words.slice(0, 10).join(" ")}…` : words.join(" ");
 }
 
 function stance(verb: string, negative: boolean): string {
@@ -687,6 +864,7 @@ function parseLlmFacts(raw: string, source: string): ExtractedFact[] {
       quote: row.quote,
       sensitivity: row.sensitivity === "private" ? "private" : "normal",
     };
+    if (typeof row.detail === "string" && row.detail.trim()) fact.detail = row.detail.trim().slice(0, DETAIL_MAX);
     if (row.type === "memory" && (row.kind === "episodic" || row.kind === "procedural" || row.kind === "semantic")) fact.kind = row.kind;
     if (row.type === "thread") {
       fact.decided = stringList(row.decided);
