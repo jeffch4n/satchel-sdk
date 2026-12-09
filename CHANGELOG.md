@@ -16,6 +16,7 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ### Fixed
 
+- Google Sheets writes no longer race. Each write claims the sheet's next revision (developer metadata on the spreadsheet) in the same atomic request as its rows, so a write planned on a stale read, including one aimed at a row that another writer's delete moved, is refused whole and planned again on a fresh read. A claimed write needs no read-back: a write tool call is now 1 read and 1 write. Four lost races in a row give `StorageBusyError`. `SheetsClient.read` may return a `revision` and `write` takes an optional `WriteGuard`; clients without them keep the read-back below.
 - Google Sheets reads a version-checked write back. If another writer owns the row, the loser gets `VersionConflictError` (the same error as Postgres) and that write is not kept. A retry of a key that landed is still a replay. One window remains: a write that lands after the other writer has already read its own token back can still overwrite the row. Postgres has no such window.
 
 ## 0.2.0 - 2026-12-07
