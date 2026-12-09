@@ -38,6 +38,8 @@ export {
   CLAIM_BASE,
   CLAIM_KEY,
   KEEP_CLAIMS,
+  LOG_ARCHIVE_AT,
+  LOG_ARCHIVE_TAB,
   withRetry,
   type RetryOptions,
   type SheetRevision,

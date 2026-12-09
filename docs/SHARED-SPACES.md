@@ -77,7 +77,7 @@ The record types and rules stay as they are, including the `message` type behind
 
 A version 1 or 2 manifest reads as a private space with one implicit owner, so existing Satchels keep working unchanged.
 
-Members live in the manifest, not in a separate sheet tab. A Sheets space uses the same tabs as a private Satchel (Manifest, Preferences, Memories, Threads, Messages, Log).
+Members live in the manifest, not in a separate sheet tab. A Sheets space uses the same tabs as a private Satchel (Manifest, Preferences, Memories, Threads, Messages, Log, and Log archive once the Log grows past 1,000 rows).
 
 By default every assistant of a member gets what the member's role allows, so an assistant connected later works in the member's spaces without another step. An explicit grant for `memberId/agent` narrows that assistant further. An assistant's access can never exceed its member's role, and a removed member's assistants are refused even if a stale grant is left behind.
 

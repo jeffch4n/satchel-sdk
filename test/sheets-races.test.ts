@@ -248,6 +248,18 @@ describe("GoogleSheetsClient write claims", () => {
     expect((gets[0] as { fields: string }).fields).toContain("developerMetadata(metadataId,metadataKey)");
   });
 
+  it("sends adjacent row deletes as one range", async () => {
+    const { client, batches } = stubbed();
+    await client.read(["Memories"]);
+    const changes: RowWrite[] = [3, 2, 1, 0, 7].map((index) => ({ kind: "delete" as const, tab: "Memories", index }));
+    await client.write(changes);
+    const requests = (batches[0] as { requestBody: { requests: Record<string, unknown>[] } }).requestBody.requests;
+    expect(requests).toEqual([
+      { deleteDimension: { range: { sheetId: 11, dimension: "ROWS", startIndex: 1, endIndex: 5 } } },
+      { deleteDimension: { range: { sheetId: 11, dimension: "ROWS", startIndex: 8, endIndex: 9 } } },
+    ]);
+  });
+
   it("claims first and drops old claims last, in the same batchUpdate", async () => {
     const { client, batches } = stubbed();
     await client.read(["Memories"]);
