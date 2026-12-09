@@ -4,6 +4,12 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ## Unreleased
 
+### Performance (Sheets Log archive)
+
+- The Sheets Log no longer grows without limit. Once it passes 1,000 rows (`LOG_ARCHIVE_AT`), the write that crosses the limit moves rows older than a week to a "Log archive" tab, keeping at least the newest 200 in the Log. The move is one guarded write: the rows are appended to the archive and deleted from the Log together, and the write lands only if nobody wrote since the Log was read. It doesn't run without revision claims. Writes read only the Log, so a save no longer slows down as history grows. A retry from the last week is still recognized.
+- `readLog` returns the archive and the Log together, oldest first, so history, export, moves and message replies are unchanged. A `since` filter that starts inside the Log skips reading the archive.
+- `GoogleSheetsClient.write` sends adjacent row deletes as one range.
+
 ### Performance (cold starts and background work)
 
 - `HandlerDeps.waitUntil`: when set (for example Vercel's or Cloudflare's `waitUntil`), the MCP and A2A handlers renew storage change notifications and close storage after the response is sent, so a renewal never delays an agent's answer. Without it, behaviour is unchanged.

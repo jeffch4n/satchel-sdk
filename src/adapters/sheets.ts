@@ -172,6 +172,22 @@ export const HEADERS: Record<keyof typeof TABS, string[]> = {
   log: ["at", "action", "record_id", "record_type", "agent", "version", "idempotency_key", "record_json", TOKEN],
 };
 
+/**
+ * Old Log rows move here so the Log stays short. Every write reads the whole
+ * Log to recognize a retried idempotency key, so a Log that only grows makes
+ * every save slower. The archive is read only for history (readLog), never
+ * on the write path. Same columns as the Log.
+ */
+export const LOG_ARCHIVE_TAB = "Log archive";
+/** Archive once the Log holds more rows than this. */
+export const LOG_ARCHIVE_AT = 1000;
+/** Rows the Log always keeps, newest last. */
+const LOG_KEEP_ROWS = 200;
+/** Rows newer than this stay in the Log: a retry of a write is recognized from the Log alone. */
+const LOG_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+/** Don't spend a write moving fewer rows than this. */
+const LOG_ARCHIVE_MIN = 100;
+
 const HASH_COL: Record<RecordType, number> = { preference: 11, memory: 12, thread: 15, message: 16 };
 
 /** Column of `writer_token`. Messages keep `woken_at` between the history columns and the token. */
@@ -358,7 +374,7 @@ function rowToEvent(row: string[]): LogEvent {
 
 const RECORD_TABS: string[] = RECORD_TYPES.map((t) => TABS[t]);
 const headersOf = (tab: string): string[] =>
-  HEADERS[(Object.keys(TABS) as (keyof typeof TABS)[]).find((k) => TABS[k] === tab)!];
+  tab === LOG_ARCHIVE_TAB ? HEADERS.log : HEADERS[(Object.keys(TABS) as (keyof typeof TABS)[]).find((k) => TABS[k] === tab)!];
 
 /** One version-checked write waiting for its read-back. `previous` is the raw row before this attempt, or null for a create. */
 interface ApplyAttempt {
@@ -430,6 +446,8 @@ export class SheetsAdapter implements StorageAdapter {
   /** Manifest and record tabs, as last read or written. */
   private tabs?: Map<string, string[][]>;
   private log?: string[][];
+  /** Rows of the Log archive tab, loaded only by readLog. */
+  private archive?: string[][];
   private loading?: Promise<void>;
   /** Set by expectWrites(): read the Log with the first records read. */
   private logWithRecords = false;
@@ -534,7 +552,9 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
-    return this.retrying(() => this.applyOnce(writes));
+    const result = await this.retrying(() => this.applyOnce(writes));
+    await this.archiveOldLog();
+    return result;
   }
 
   private async applyOnce(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
@@ -571,7 +591,9 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
-    return this.retrying(() => this.removeOnce(id, ifVersion, event));
+    const result = await this.retrying(() => this.removeOnce(id, ifVersion, event));
+    await this.archiveOldLog();
+    return result;
   }
 
   private async removeOnce(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
@@ -596,19 +618,24 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async appendLog(event: LogEvent): Promise<void> {
-    return this.retrying(async () => {
+    await this.retrying(async () => {
       this.begin();
       await this.load(false, true);
       if (!this.seen(event.idempotencyKey)) {
         await this.commit([{ kind: "append", tab: TABS.log, rows: [eventToRow(event)] }]);
       }
     });
+    await this.archiveOldLog();
   }
 
   async readLog(filter?: LogFilter): Promise<LogEvent[]> {
     this.begin();
-    await this.load(false, true);
-    let events = this.log!.filter((r) => r[0]).map(rowToEvent);
+    // History older than the Log's first row is in the archive. Skip that read when the filter can't reach it.
+    const oldestLive = this.log?.find((r) => r[0])?.[0];
+    const recentOnly = !!filter?.since && !!oldestLive && filter.since >= oldestLive;
+    await this.load(false, true, !recentOnly);
+    const rows = recentOnly ? this.log! : [...(this.archive ?? []), ...this.log!];
+    let events = rows.filter((r) => r[0]).map(rowToEvent);
     if (filter?.recordId) events = events.filter((e) => e.recordId === filter.recordId);
     if (filter?.action) events = events.filter((e) => e.action === filter.action);
     if (filter?.since) events = events.filter((e) => e.at >= filter.since!);
@@ -697,7 +724,45 @@ export class SheetsAdapter implements StorageAdapter {
   invalidateCache(): void {
     this.tabs = undefined;
     this.log = undefined;
+    this.archive = undefined;
     this.revision = undefined;
+  }
+
+  /**
+   * Move Log rows older than a week to the Log archive tab, once the Log has
+   * grown past LOG_ARCHIVE_AT rows. One guarded write: the rows are appended
+   * to the archive and deleted from the Log in the same request, and it lands
+   * only if nobody wrote since this adapter read the Log, so two writers can't
+   * both move (and delete) the same rows. Without revision claims it doesn't
+   * run. Never fails the write that triggered it.
+   */
+  private async archiveOldLog(tabAdded = false): Promise<void> {
+    if (this.batchQueue || !this.revision || !this.log || this.log.length <= LOG_ARCHIVE_AT) return;
+    const cutoff = new Date(Date.now() - LOG_KEEP_MS).toISOString();
+    const max = this.log.length - LOG_KEEP_ROWS;
+    let n = 0;
+    while (n < max && (this.log[n][0] ?? "") < cutoff) n++;
+    if (n < LOG_ARCHIVE_MIN) return;
+    const moved = this.log.slice(0, n).map((r) => [...r]);
+    const changes: RowWrite[] = [{ kind: "append", tab: LOG_ARCHIVE_TAB, rows: moved }];
+    for (let i = 0; i < n; i++) changes.push({ kind: "delete", tab: TABS.log, index: i });
+    try {
+      await this.commit(changes);
+      this.archive?.push(...moved);
+    } catch (err) {
+      if (!tabAdded && /No tab/.test(String((err as Error)?.message))) {
+        // A sheet made before the archive existed: add the tab, read the Log again, and try once more.
+        try {
+          await this.client.addTabs([{ name: LOG_ARCHIVE_TAB, headers: HEADERS.log }]);
+          await this.load(false, true);
+        } catch {
+          return;
+        }
+        return this.archiveOldLog(true);
+      }
+      // Someone wrote meanwhile (or Google refused): a later write tries again.
+      if (!(err instanceof SheetChangedError)) console.warn(`Satchel: couldn't archive old Log rows: ${(err as Error)?.message}`.slice(0, 300));
+    }
   }
 
   /** Without the request cache, every call starts from a fresh read. */
@@ -716,19 +781,20 @@ export class SheetsAdapter implements StorageAdapter {
    * as Messages) gets the tab added the first time it is read, so older
    * Satchels keep working without a manual upgrade.
    */
-  private async load(records: boolean, log: boolean): Promise<void> {
+  private async load(records: boolean, log: boolean, archive = false): Promise<void> {
     // Tools look things up in parallel; let them share one read.
     while (this.loading) await this.loading;
-    const done = this.read(records, log);
+    const done = this.read(records, log, archive);
     this.loading = done.finally(() => (this.loading = undefined));
     await this.loading;
   }
 
-  private async read(records: boolean, log: boolean): Promise<void> {
+  private async read(records: boolean, log: boolean, archive = false): Promise<void> {
     if (records && this.logWithRecords) log = true;
     const wanted = [
       ...(records && !this.tabs ? [TABS.manifest, ...RECORD_TABS] : []),
       ...(log && !this.log ? [TABS.log] : []),
+      ...(archive && !this.archive ? [LOG_ARCHIVE_TAB] : []),
     ];
     if (!wanted.length) return;
     const found = await this.client.read(wanted);
@@ -736,7 +802,7 @@ export class SheetsAdapter implements StorageAdapter {
     if (!this.tabs && !this.log) this.revision = found.revision;
     const missing = wanted.filter((t) => !found.has(t));
     // Only upgrade a sheet that is already a Satchel (it has a Manifest tab).
-    const isSatchel = found.has(TABS.manifest) || (!wanted.includes(TABS.manifest) && !!this.tabs);
+    const isSatchel = found.has(TABS.manifest) || found.has(TABS.log) || (!wanted.includes(TABS.manifest) && !!this.tabs);
     if (missing.length && isSatchel && missing.some((t) => t !== TABS.manifest)) {
       const add = missing.filter((t) => t !== TABS.manifest);
       await this.client.addTabs(add.map((name) => ({ name, headers: headersOf(name) })));
@@ -744,6 +810,8 @@ export class SheetsAdapter implements StorageAdapter {
     for (const t of missing) found.set(t, []);
     if (wanted.includes(TABS.log)) this.log = found.get(TABS.log)!;
     found.delete(TABS.log);
+    if (wanted.includes(LOG_ARCHIVE_TAB)) this.archive = found.get(LOG_ARCHIVE_TAB)!;
+    found.delete(LOG_ARCHIVE_TAB);
     if (wanted.includes(TABS.manifest)) this.tabs = found;
   }
 
@@ -803,7 +871,7 @@ export class SheetsAdapter implements StorageAdapter {
     );
     const headers: RowWrite[] = [];
     for (const c of changes) {
-      if (c.tab === TABS.log || c.tab === TABS.manifest || seen.has(c.tab)) continue;
+      if (c.tab === TABS.log || c.tab === LOG_ARCHIVE_TAB || c.tab === TABS.manifest || seen.has(c.tab)) continue;
       if (c.kind === "append" || c.kind === "update" || c.kind === "delete") {
         seen.add(c.tab);
         headers.push({ kind: "update", tab: c.tab, index: -1, row: [...headersOf(c.tab)] });
@@ -1367,7 +1435,14 @@ export class GoogleSheetsClient implements SheetsClient {
       if (id === undefined) throw new Error(`No tab ${tab}`);
       return id;
     };
-    const rowRequests: sheets_v4.Schema$Request[] = changes.map((c) => {
+    // Adjacent single-row deletes (highest index first, as orderWrites sends them) become one range.
+    const merged: (RowWrite | { kind: "deleteRange"; tab: string; start: number; end: number })[] = [];
+    for (const c of changes) {
+      const last = merged[merged.length - 1];
+      if (c.kind === "delete" && last?.kind === "deleteRange" && last.tab === c.tab && last.start === c.index + 1) last.start = c.index;
+      else merged.push(c.kind === "delete" ? { kind: "deleteRange", tab: c.tab, start: c.index, end: c.index + 1 } : c);
+    }
+    const rowRequests: sheets_v4.Schema$Request[] = merged.map((c) => {
       switch (c.kind) {
         case "append":
           return { appendCells: { sheetId: sheetId(c.tab), rows: c.rows.map(toCells), fields: "userEnteredValue" } };
@@ -1379,12 +1454,14 @@ export class GoogleSheetsClient implements SheetsClient {
               fields: "userEnteredValue",
             },
           };
-        case "delete":
+        case "deleteRange":
           return {
             deleteDimension: {
-              range: { sheetId: sheetId(c.tab), dimension: "ROWS", startIndex: c.index + 1, endIndex: c.index + 2 },
+              range: { sheetId: sheetId(c.tab), dimension: "ROWS", startIndex: c.start + 1, endIndex: c.end + 1 },
             },
           };
+        default:
+          throw new Error(`Unknown row change ${(c as { kind: string }).kind}`);
       }
     });
     const requests: sheets_v4.Schema$Request[] = guard
