@@ -122,6 +122,13 @@ export interface StorageAdapter {
    * a move that failed partway, on a store the move found empty.
    */
   clear?(): Promise<void>;
+
+  /**
+   * Optional hint: this request is about to write. A backend that reads its
+   * history separately (Sheets) can then fetch it with the first read and
+   * save a round trip. Purely an optimization; ignoring it is always correct.
+   */
+  expectWrites?(): void;
 }
 
 export interface SearchOptions {

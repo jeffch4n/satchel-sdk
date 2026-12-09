@@ -3,7 +3,8 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
-import { PostgresAdapter } from "../adapters/postgres.js";
+import { PostgresAdapter, sharedPostgresPool } from "../adapters/postgres.js";
+import type pg from "pg";
 import { PrivateNetworkError } from "../core/network.js";
 import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
 import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
@@ -19,7 +20,7 @@ import {
 } from "./credentials.js";
 import { followMove } from "./move.js";
 import { ensureWatch } from "./watch.js";
-import { buildMcpServer, type SpaceHandle } from "./tools.js";
+import { buildMcpServer, PRIVATE_SPACE, type SpaceHandle } from "./tools.js";
 
 /** Bounded warm-lambda cache of Google OAuth access tokens (never persisted). */
 const accessTokenCache = new Map<string, { token: string; expiry: number }>();
@@ -123,16 +124,25 @@ export function describeStorageError(err: unknown): { category: StorageErrorCate
   return null;
 }
 
+export interface EnvDepsOptions {
+  /**
+   * Called for each new Postgres pool the server keeps between requests,
+   * e.g. Vercel's `attachDatabasePool`, so idle connections close cleanly.
+   */
+  onPostgresPool?: (pool: pg.Pool) => void;
+}
+
 /** Default deps from environment variables, for deployment. */
-export function depsFromEnv(env: Record<string, string | undefined> = process.env): HandlerDeps {
+export function depsFromEnv(env: Record<string, string | undefined> = process.env, opts: EnvDepsOptions = {}): HandlerDeps {
   return {
     key: parseKeys(env.SATCHEL_SECRET, env.SATCHEL_SECRET_PREVIOUS),
     baseUrl: (env.SATCHEL_URL ?? "").replace(/\/$/, "") || undefined,
     watch: env.SATCHEL_STORAGE_WATCH !== "0" && env.SATCHEL_STORAGE_WATCH !== "false",
     openStorage: async (target) => {
       if (target.kind === "postgres") {
-        const adapter = new PostgresAdapter({ connection: target.url, schema: target.schema, publicOnly: !allowPrivateDatabases(env) });
-        return { adapter, close: () => adapter.close() };
+        // A pool kept between requests: a warm instance skips the connection handshake.
+        const pool = sharedPostgresPool(target.url, { publicOnly: !allowPrivateDatabases(env), onCreate: opts.onPostgresPool });
+        return { adapter: new PostgresAdapter({ connection: pool, schema: target.schema }) };
       }
       if (target.kind === "github") {
         return { adapter: new GitHubAdapter(new GitHubFetchClient(target)) };
@@ -245,15 +255,44 @@ export const busy = (err: StorageBusyError) =>
     headers: { "content-type": "application/json", "retry-after": String(err.retryAfterSeconds) },
   });
 
-/** True if the JSON-RPC body (one message or a batch) includes a tools/call. */
-async function callsTools(req: Request): Promise<boolean> {
-  if (req.method !== "POST") return false;
+/** Tools that write to storage. A hint only: a tool missing here still works, with one more read. */
+const WRITING_TOOLS = new Set([
+  "satchel_write",
+  "satchel_forget",
+  "satchel_capture",
+  "satchel_send_message",
+  "satchel_mark_read",
+  "satchel_wake_setup",
+]);
+
+interface ToolCalls {
+  /** Some message in the body is a tools/call. */
+  any: boolean;
+  /** Some call writes to the user's own (private) storage. */
+  writesPrivate: boolean;
+  /** Some call writes, possibly to a shared space. */
+  writes: boolean;
+}
+
+/** What the JSON-RPC body (one message or a batch) asks of storage. */
+async function toolCalls(req: Request): Promise<ToolCalls> {
+  const none = { any: false, writesPrivate: false, writes: false };
+  if (req.method !== "POST") return none;
   try {
     const body: unknown = await req.clone().json();
-    const msgs = Array.isArray(body) ? body : [body];
-    return msgs.some((m) => (m as { method?: unknown })?.method === "tools/call");
+    const msgs = (Array.isArray(body) ? body : [body]) as { method?: unknown; params?: { name?: unknown; arguments?: { space?: unknown } } }[];
+    const calls = msgs.filter((m) => m?.method === "tools/call");
+    const writing = calls.filter((m) => WRITING_TOOLS.has(String(m.params?.name)));
+    return {
+      any: calls.length > 0,
+      writes: writing.length > 0,
+      writesPrivate: writing.some((m) => {
+        const space = m.params?.arguments?.space;
+        return space === undefined || space === PRIVATE_SPACE;
+      }),
+    };
   } catch {
-    return false; // not JSON: the MCP transport refuses it without storage
+    return none; // not JSON: the MCP transport refuses it without storage
   }
 }
 
@@ -288,7 +327,10 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     let shared: SpaceHandle[] = [];
     let satchel = new Satchel(storage.adapter);
     const touched: Touched[] = [];
-    if (await callsTools(req)) {
+    const calls = await toolCalls(req);
+    if (calls.any) {
+      // A write checks the history for its idempotency key: fetch it with the first read.
+      if (calls.writesPrivate) storage.adapter.expectWrites?.();
       // If the Satchel moved (say from a Sheet to Postgres), old keys follow it there.
       const followed = await followMove(storage, { key: deps.key, open: deps.openStorage });
       if (followed.storage !== storage) opened.push((storage = followed.storage));
@@ -298,7 +340,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
       if (problem) return unauthorized(req, deps, problem, "invalid_token");
       const target = followed.movedTarget ? openTarget(followed.movedTarget, deps.key) : cred.storage;
       if (target) touched.push({ satchel, target });
-      shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched);
+      shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched, calls.writes);
     }
     const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
     const transport = new WebStandardStreamableHTTPServerTransport({
@@ -340,6 +382,7 @@ async function sharedSpaces(
   deps: HandlerDeps,
   opened: OpenedStorage[],
   touched: Touched[] = [],
+  writes = false,
 ): Promise<SpaceHandle[]> {
   const manifest = await priv.storage.getManifest();
   const memberId = manifest?.owner?.memberId;
@@ -359,6 +402,7 @@ async function sharedSpaces(
           if (!target) throw new Error("This space's access can't be read; join it again");
           const first = await deps.openStorage(target);
           opened.push(first);
+          if (writes) first.adapter.expectWrites?.();
           const { storage, manifest: spaceManifest, movedTarget } = await followMove(first, { key: deps.key, open: deps.openStorage }, memberId);
           if (storage !== first) opened.push(storage);
           if (spaceManifest?.space?.id !== link.id) throw new Error("This space was moved or deleted");
