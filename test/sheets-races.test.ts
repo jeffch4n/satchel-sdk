@@ -236,7 +236,7 @@ describe("GoogleSheetsClient write claims", () => {
         },
       },
     };
-    Object.assign(client as object, { api });
+    Object.assign(client as object, { sheetsApi: Promise.resolve(api) });
     return { client, batches, gets };
   }
 

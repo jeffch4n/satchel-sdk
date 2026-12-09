@@ -1,7 +1,7 @@
 import { captureFacts, captureSummary } from "../core/capture.js";
 import { ALL_AGENTS, Satchel, ValidationError, AccessDeniedError } from "../core/satchel.js";
 import type { MessageRecord } from "../core/types.js";
-import { bearerChallenge, busy, credentialFrom, keepWatching, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
+import { bearerChallenge, busy, credentialFrom, finishLater, keepWatching, publicOrigin, redactSecrets, tokenOrigins, type HandlerDeps } from "../server/handler.js";
 import { StorageBusyError } from "../adapters/sheets.js";
 import { accessProblem, credentialProblem, InvalidCredentialError, openCredential, openTarget } from "../server/credentials.js";
 import { followMove } from "../server/move.js";
@@ -136,6 +136,7 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
 
   let v: A2AVersion | undefined;
   let storage = await deps.openStorage(cred.storage);
+  let after: (() => Promise<void>) | undefined;
   try {
     v = versionOf(req, body.method);
     const op = METHODS[body.method];
@@ -148,7 +149,7 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     const wake: WakeDeps = { key: deps.key, fetch: deps.fetch, resolve: deps.resolve };
     const result = await run(op, obj(body.params) ?? {}, { satchel, agent: cred.agent, v, wake });
     const target = followed.movedTarget ? openTarget(followed.movedTarget, deps.key) : cred.storage;
-    if (target) await keepWatching(req, deps, [{ satchel, target }]);
+    if (target) after = () => keepWatching(req, deps, [{ satchel, target }]);
     return rpc(id, { result }, v);
   } catch (err) {
     if (err instanceof StorageBusyError) return busy(err);
@@ -158,7 +159,10 @@ export async function handleA2ARequest(req: Request, deps: A2AHandlerDeps): Prom
     console.error("[satchel/a2a]", redactSecrets((err as Error)?.message ?? "Internal error"));
     return rpc(id, { error: { code: E.internal, message: "Internal error" } }, v);
   } finally {
-    await storage.close?.();
+    const opened = storage;
+    await finishLater(deps, after, async () => {
+      await opened.close?.();
+    });
   }
 }
 

@@ -90,3 +90,56 @@ describe.skipIf(!url)("Postgres connections between requests", () => {
     }
   });
 });
+
+describe("work after the response", () => {
+  it("hands watch upkeep and closing to waitUntil instead of delaying the answer", async () => {
+    const { finishLater } = await import("../src/index.js");
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const queued: Promise<unknown>[] = [];
+    await finishLater(
+      { key: randomBytes(32), openStorage: async () => { throw new Error("unused"); }, waitUntil: (p) => queued.push(p) },
+      async () => { await gate; order.push("after"); },
+      async () => { order.push("close"); },
+    );
+    order.push("answered");
+    release();
+    await Promise.all(queued);
+    expect(order).toEqual(["answered", "after", "close"]);
+  });
+
+  it("without waitUntil, finishes the work and closes before returning", async () => {
+    const { finishLater } = await import("../src/index.js");
+    const order: string[] = [];
+    await finishLater(
+      { key: randomBytes(32), openStorage: async () => { throw new Error("unused"); } },
+      async () => { order.push("after"); throw new Error("ignored"); },
+      async () => { order.push("close"); },
+    );
+    order.push("answered");
+    expect(order).toEqual(["after", "close", "answered"]);
+  });
+
+  it("the MCP handler defers watch upkeep for a tool call", async () => {
+    const key = randomBytes(32);
+    const sheet = new FakeSheetsClient();
+    const owner = new Satchel(new SheetsAdapter(sheet));
+    await owner.init();
+    await owner.grant({ agent: "dots", read: ["memory"], write: ["memory"] });
+    const queued: Promise<unknown>[] = [];
+    const deps: HandlerDeps = { key, openStorage: async () => ({ adapter: new SheetsAdapter(sheet, { cache: true }) }), waitUntil: (p) => queued.push(p) };
+    const cred = sealCredential({ v: 1, agent: "dots", storage: { kind: "google-sheets", spreadsheetId: "s", refreshToken: "rt" }, iat: "2026-12-03T00:00:00Z" }, key);
+    const res = await handleMcpRequest(
+      new Request("https://s.test/api/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json", accept: "application/json, text/event-stream", authorization: `Bearer ${cred}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "satchel_list", arguments: {} } }),
+      }),
+      deps,
+    );
+    expect(res.status).toBe(200);
+    expect(queued).toHaveLength(1);
+    await Promise.all(queued);
+  });
+});

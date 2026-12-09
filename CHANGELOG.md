@@ -4,6 +4,11 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ## Unreleased
 
+### Performance (cold starts and background work)
+
+- `HandlerDeps.waitUntil`: when set (for example Vercel's or Cloudflare's `waitUntil`), the MCP and A2A handlers renew storage change notifications and close storage after the response is sent, so a renewal never delays an agent's answer. Without it, behaviour is unchanged.
+- The Google API library loads on first use instead of at import. A request that never opens a sheet (MCP `initialize`, `tools/list`) skips it; importing the SDK took about 20% less time in local measurements (162ms to 128ms on average).
+
 ### Performance
 
 - A Google Sheets write tool call takes 2 reads instead of 3. The MCP handler tells the adapter a write is coming (`StorageAdapter.expectWrites`, optional), and the Sheets adapter then reads the Log in the same request as the records.
