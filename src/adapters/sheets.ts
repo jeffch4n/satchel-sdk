@@ -48,18 +48,88 @@ export type RowWrite =
   | { kind: "delete"; tab: string; index: number };
 
 /**
+ * Which writes a spreadsheet has seen. Every guarded write claims the next
+ * number, `seq + 1`, as a developer metadata id on the spreadsheet, in the
+ * same atomic request as its rows. Google refuses an id that is already in
+ * use, so two writers that read the same `seq` cannot both land. `claims`
+ * are the numbers still stored; older ones are dropped as new ones land.
+ */
+export interface SheetRevision {
+  seq: number;
+  claims: number[];
+}
+
+/** What read() returns: rows by tab, plus the revision when the client tracks one. */
+export type SheetsSnapshot = Map<string, string[][]> & { revision?: SheetRevision };
+
+/** Claim `claim` (refused if taken) and drop the old claims in `drop`, in the write's own request. */
+export interface WriteGuard {
+  claim: number;
+  drop: number[];
+}
+
+/** Developer metadata key and id range used for write claims. Ids are spreadsheet-wide and must be positive int32s. */
+export const CLAIM_KEY = "satchel.rev";
+export const CLAIM_BASE = 1_500_000_000;
+/** Claims kept on the sheet. A writer whose read is more than this many writes old could slip past, so keep it well above the writes that fit in one read-to-write gap. */
+export const KEEP_CLAIMS = 10;
+
+/** The guard for the write that follows `rev`. */
+export function guardAfter(rev: SheetRevision): WriteGuard {
+  const claim = rev.seq + 1;
+  return { claim, drop: rev.claims.filter((c) => c <= claim - KEEP_CLAIMS) };
+}
+
+/** The revision once a write guarded by guardAfter(rev) has landed. */
+export function revisionAfter(rev: SheetRevision): SheetRevision {
+  const { claim, drop } = guardAfter(rev);
+  return { seq: claim, claims: [...rev.claims.filter((c) => !drop.includes(c)), claim] };
+}
+
+/** Read the claims out of a spreadsheet's developer metadata. */
+export function revisionOf(metadata: { metadataId?: number | null; metadataKey?: string | null }[]): SheetRevision {
+  const claims = metadata
+    .filter((m) => m.metadataKey === CLAIM_KEY && typeof m.metadataId === "number" && m.metadataId > CLAIM_BASE)
+    .map((m) => m.metadataId! - CLAIM_BASE)
+    .sort((a, b) => a - b);
+  return { seq: claims.length ? claims[claims.length - 1] : 0, claims };
+}
+
+/**
+ * The sheet changed between this adapter's read and its write, so the write
+ * was refused and nothing landed. The adapter re-reads and tries again.
+ */
+export class SheetChangedError extends Error {
+  constructor(cause?: unknown) {
+    super("The spreadsheet changed while this write was being prepared");
+    this.name = "SheetChangedError";
+    if (cause) Object.assign(this, { cause });
+  }
+}
+
+/**
  * The spreadsheet operations Satchel needs, shaped so each one is a single
  * API request: Google counts quota per request, not per row or per tab.
  * `GoogleSheetsClient` implements it against the real API; tests use
  * `FakeSheetsClient`.
  */
 export interface SheetsClient {
-  /** Data rows of each named tab, all in one read. A tab that doesn't exist is left out of the result. */
-  read(tabs: string[]): Promise<Map<string, string[][]>>;
+  /**
+   * Data rows of each named tab, all in one read. A tab that doesn't exist is
+   * left out of the result. A client that supports guarded writes also
+   * returns the sheet's revision.
+   */
+  read(tabs: string[]): Promise<SheetsSnapshot>;
   /** Add tabs with their header rows. */
   addTabs(tabs: { name: string; headers: string[] }[]): Promise<void>;
-  /** Apply every change in one request, all or nothing. Deletes in one tab must come highest index first. */
-  write(changes: RowWrite[]): Promise<void>;
+  /**
+   * Apply every change in one request, all or nothing. Deletes in one tab
+   * must come highest index first. With a guard, the request also claims
+   * `guard.claim` and fails, writing nothing, if that claim is taken.
+   */
+  write(changes: RowWrite[], guard?: WriteGuard): Promise<void>;
+  /** The current revision alone, used to tell a lost claim from another failure. */
+  revision?(): Promise<SheetRevision>;
   /** Optional: a Google Drive files.watch channel on this spreadsheet. */
   watch?(opts: { id: string; address: string; token: string; expiresAt: Date }): Promise<{ resourceId?: string; expiresAt?: string }>;
   /** Optional: stop a channel made by watch. */
@@ -339,21 +409,21 @@ export interface SheetsAdapterOptions {
  * Drive, a tab per record type, one row per record. People can read and edit
  * it by hand.
  *
- * Quota: Google allows about 60 reads and 60 writes a minute per user. A
- * successful mutation is still one write (the record and its log row, in one
- * batchUpdate) plus one read-back. Losing the race adds a second write that
- * drops the log row that no longer matches the sheet. A lock row would spend
- * that extra write on every mutation, including the ones nobody races.
+ * Concurrent writers: rows are addressed by position, so a write planned on
+ * an old read could land on a row that moved, or overwrite a newer version.
+ * Each write therefore claims the sheet's next revision number in the same
+ * atomic batchUpdate as its rows (see SheetRevision). If anyone wrote since
+ * this adapter read, the claim is taken, Google refuses the whole request,
+ * and the adapter re-reads and plans the write again, so version checks and
+ * row positions are always judged against the sheet as it is. A mutation is
+ * one read and one write; a lost race costs one more of each.
  *
- * Sheets has no conditional update: a batchUpdate cannot stop when a cell
- * isn't the value we expect, so the read-back is the tightest check that
- * keeps the common path at one write. It does not close the race completely.
- * If this writer reads its own token back and returns, and another writer who
- * already sampled the old version then overwrites the row, both calls succeed.
- * That window is one read-back round trip. Deletes are also by row index, so
- * two deletes can both observe the row gone, and a delete racing an update can
- * land on a shifted index. Postgres checks the version inside the write's
- * transaction and has neither gap.
+ * What the claim doesn't cover: people editing the sheet by hand (changed
+ * cells are caught by the row hash, but inserting, deleting or sorting rows
+ * by hand is not), and clients that don't report a revision. For those the
+ * adapter falls back to reading its writer token back after each write,
+ * which catches most races but not all. Postgres checks the version inside
+ * the write's transaction.
  */
 export class SheetsAdapter implements StorageAdapter {
   readonly kind = "google-sheets";
@@ -366,6 +436,10 @@ export class SheetsAdapter implements StorageAdapter {
   private batchQueue?: RowWrite[];
   /** Version-checked writes queued by runBatch, confirmed once after the flush. */
   private checks?: Attempt[];
+  /** Revision of the oldest data loaded; the next write claims the one after it. Unset for clients without revisions. */
+  private revision?: SheetRevision;
+  /** Revision the queued batch was planned on. */
+  private batchRevision?: SheetRevision;
 
   constructor(
     private readonly client: SheetsClient,
@@ -392,6 +466,7 @@ export class SheetsAdapter implements StorageAdapter {
     const missing = all.filter((t) => !found.has(t));
     if (missing.length) await this.client.addTabs(missing.map((name) => ({ name, headers: headersOf(name) })));
     for (const t of missing) found.set(t, []);
+    this.revision = found.revision;
     this.log = found.get(TABS.log)!;
     found.delete(TABS.log);
     this.tabs = found;
@@ -404,6 +479,10 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async setManifest(manifest: Manifest): Promise<void> {
+    return this.retrying(() => this.setManifestOnce(manifest));
+  }
+
+  private async setManifestOnce(manifest: Manifest): Promise<void> {
     this.begin();
     const rows = (await this.records()).get(TABS.manifest)!;
     const index = rows.findIndex((r) => r[0] === "manifest");
@@ -455,6 +534,10 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async apply(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
+    return this.retrying(() => this.applyOnce(writes));
+  }
+
+  private async applyOnce(writes: RecordWrite[]): Promise<{ replayed: boolean }> {
     this.begin();
     if (!writes.length) return { replayed: false };
     await this.load(true, true);
@@ -488,6 +571,10 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async remove(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
+    return this.retrying(() => this.removeOnce(id, ifVersion, event));
+  }
+
+  private async removeOnce(id: string, ifVersion: number, event: LogEvent): Promise<{ replayed: boolean }> {
     this.begin();
     await this.load(true, true);
     const prior = this.judge(event.idempotencyKey);
@@ -509,11 +596,13 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async appendLog(event: LogEvent): Promise<void> {
-    this.begin();
-    await this.load(false, true);
-    if (!this.seen(event.idempotencyKey)) {
-      await this.commit([{ kind: "append", tab: TABS.log, rows: [eventToRow(event)] }]);
-    }
+    return this.retrying(async () => {
+      this.begin();
+      await this.load(false, true);
+      if (!this.seen(event.idempotencyKey)) {
+        await this.commit([{ kind: "append", tab: TABS.log, rows: [eventToRow(event)] }]);
+      }
+    });
   }
 
   async readLog(filter?: LogFilter): Promise<LogEvent[]> {
@@ -528,16 +617,18 @@ export class SheetsAdapter implements StorageAdapter {
   }
 
   async importAll(records: ContextRecord[], log: LogEvent[]): Promise<void> {
-    this.begin();
-    await this.load(true, true);
-    if ((await this.list()).length > 0) throw new StoreNotEmptyError(this.kind);
-    const changes: RowWrite[] = [];
-    for (const t of RECORD_TYPES) {
-      const rows = records.filter((r) => r.type === t).map(recordToRow);
-      if (rows.length) changes.push({ kind: "append", tab: TABS[t], rows });
-    }
-    if (log.length) changes.push({ kind: "append", tab: TABS.log, rows: log.map((e) => eventToRow(e)) });
-    if (changes.length) await this.commit(changes);
+    return this.retrying(async () => {
+      this.begin();
+      await this.load(true, true);
+      if ((await this.list()).length > 0) throw new StoreNotEmptyError(this.kind);
+      const changes: RowWrite[] = [];
+      for (const t of RECORD_TYPES) {
+        const rows = records.filter((r) => r.type === t).map(recordToRow);
+        if (rows.length) changes.push({ kind: "append", tab: TABS[t], rows });
+      }
+      if (log.length) changes.push({ kind: "append", tab: TABS.log, rows: log.map((e) => eventToRow(e)) });
+      if (changes.length) await this.commit(changes);
+    });
   }
 
   /**
@@ -546,29 +637,50 @@ export class SheetsAdapter implements StorageAdapter {
    */
   async runBatch<T>(fn: () => Promise<T>): Promise<T> {
     if (this.batchQueue) return fn();
+    // If the sheet changes before the flush, nothing in the batch lands; run it again on a fresh read.
+    return this.retrying(() => this.runBatchOnce(fn));
+  }
+
+  private async runBatchOnce<T>(fn: () => Promise<T>): Promise<T> {
     this.batchQueue = [];
     this.checks = [];
+    this.batchRevision = undefined;
     try {
       const result = await fn();
       const queued = this.batchQueue;
       const checks = this.checks ?? [];
+      const base = this.batchRevision;
       this.batchQueue = undefined;
       this.checks = undefined;
-      if (queued.length) {
-        try {
-          await this.client.write(queued);
-        } catch (err) {
-          this.invalidateCache();
-          throw err;
-        }
-      }
+      this.batchRevision = undefined;
+      if (queued.length) await this.send(queued, base);
       if (checks.length) await this.confirmQueued(checks);
       return result;
     } catch (err) {
       this.batchQueue = undefined;
       this.checks = undefined;
+      this.batchRevision = undefined;
       this.invalidateCache();
       throw err;
+    }
+  }
+
+  /**
+   * Run a write. When the sheet changed under it (SheetChangedError), nothing
+   * landed: drop what was read, wait a moment so racing writers spread out,
+   * and run it again from a fresh read. Inside a batch the flush does this.
+   */
+  private async retrying<T>(fn: () => Promise<T>): Promise<T> {
+    if (this.batchQueue) return fn();
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (!(err instanceof SheetChangedError)) throw err;
+        this.invalidateCache();
+        if (attempt >= MAX_WRITE_ATTEMPTS) throw new StorageBusyError(5, err);
+        await new Promise<void>((r) => setTimeout(r, 20 + Math.floor(Math.random() * 80 * attempt)));
+      }
     }
   }
 
@@ -585,14 +697,12 @@ export class SheetsAdapter implements StorageAdapter {
   invalidateCache(): void {
     this.tabs = undefined;
     this.log = undefined;
+    this.revision = undefined;
   }
 
   /** Without the request cache, every call starts from a fresh read. */
   private begin(): void {
-    if (!this.opts.cache && !this.batchQueue) {
-      this.tabs = undefined;
-      this.log = undefined;
-    }
+    if (!this.opts.cache && !this.batchQueue) this.invalidateCache();
   }
 
   private async records(): Promise<Map<string, string[][]>> {
@@ -622,6 +732,8 @@ export class SheetsAdapter implements StorageAdapter {
     ];
     if (!wanted.length) return;
     const found = await this.client.read(wanted);
+    // Keep the oldest revision: a write is only safe if nothing changed since the first thing it read.
+    if (!this.tabs && !this.log) this.revision = found.revision;
     const missing = wanted.filter((t) => !found.has(t));
     // Only upgrade a sheet that is already a Satchel (it has a Manifest tab).
     const isSatchel = found.has(TABS.manifest) || (!wanted.includes(TABS.manifest) && !!this.tabs);
@@ -643,15 +755,10 @@ export class SheetsAdapter implements StorageAdapter {
   private async commit(changes: RowWrite[]): Promise<void> {
     const all = this.withHeaders(this.orderWrites(changes));
     if (this.batchQueue) {
+      this.batchRevision ??= this.revision;
       this.batchQueue.push(...all);
     } else {
-      try {
-        await this.client.write(all);
-      } catch (err) {
-        this.tabs = undefined;
-        this.log = undefined;
-        throw err;
-      }
+      await this.send(all, this.revision);
     }
     for (const c of all) {
       const rows = c.tab === TABS.log ? this.log : this.tabs?.get(c.tab);
@@ -662,6 +769,30 @@ export class SheetsAdapter implements StorageAdapter {
         rows[c.index] = [...c.row];
       } else rows.splice(c.index, 1);
     }
+  }
+
+  /**
+   * One write request. With a revision, it claims the next one, so it lands
+   * only if nobody wrote since that read. A refused claim becomes
+   * SheetChangedError; anything else is passed on.
+   */
+  private async send(changes: RowWrite[], base: SheetRevision | undefined): Promise<void> {
+    try {
+      await this.client.write(changes, base && guardAfter(base));
+    } catch (err) {
+      this.invalidateCache();
+      if (!base || !this.client.revision) throw err;
+      const now = await this.client.revision().catch(() => undefined);
+      if (now && now.seq !== base.seq) throw new SheetChangedError(err);
+      // Nobody wrote, yet Google refused the claim itself: write without it, as before claims existed.
+      if (now && statusOf(err) === 400 && /metadata/i.test(String((err as Error)?.message))) {
+        console.warn(`Satchel: Google refused a write claim, writing unguarded: ${(err as Error).message}`.slice(0, 300));
+        await this.client.write(changes);
+        return;
+      }
+      throw err;
+    }
+    if (base) this.revision = revisionAfter(base);
   }
 
   /** Header refresh for each record tab this batch edits, once. Index -1 is the header row. */
@@ -755,6 +886,10 @@ export class SheetsAdapter implements StorageAdapter {
   private async afterWrite(attempt: RemoveAttempt): Promise<{ replayed: boolean }>;
   private async afterWrite(attempt: ManifestAttempt): Promise<void>;
   private async afterWrite(attempt: Attempt): Promise<{ replayed: boolean } | void> {
+    // A claimed write landed only if nobody wrote since our read: nothing to check.
+    if (this.batchQueue ? this.batchRevision : this.revision) {
+      return attempt.kind === "manifest" ? undefined : { replayed: false };
+    }
     if (this.batchQueue) {
       (this.checks ??= []).push(attempt);
       return attempt.kind === "manifest" ? undefined : { replayed: false };
@@ -973,6 +1108,9 @@ export class SheetsAdapter implements StorageAdapter {
   }
 }
 
+/** Tries for one write when other writers keep changing the sheet first. */
+const MAX_WRITE_ATTEMPTS = 4;
+
 /** Raised when Google keeps refusing for quota after a few retries. */
 export class StorageBusyError extends Error {
   constructor(readonly retryAfterSeconds: number, cause?: unknown) {
@@ -1127,29 +1265,40 @@ export class GoogleSheetsClient implements SheetsClient {
    * ids together. If a tab is missing, Google refuses the whole request, so
    * look up which tabs exist and ask again for just those.
    */
-  async read(tabs: string[]): Promise<Map<string, string[][]>> {
+  async read(tabs: string[]): Promise<SheetsSnapshot> {
     try {
       return await this.readExisting(tabs);
     } catch (err) {
       if (statusOf(err) !== 400) throw err;
       const existing = await this.titles();
       const present = tabs.filter((t) => existing.has(t));
-      return present.length ? this.readExisting(present) : new Map();
+      if (present.length) return this.readExisting(present);
+      return Object.assign(new Map<string, string[][]>(), { revision: await this.revision() });
     }
   }
 
-  private async readExisting(tabs: string[]): Promise<Map<string, string[][]>> {
+  /** The write claims on the spreadsheet (its own developer metadata), in one small read. */
+  async revision(): Promise<SheetRevision> {
+    const res = await withRetry(
+      async () => (await this.api()).spreadsheets.get({ spreadsheetId: this.spreadsheetId, fields: "developerMetadata(metadataId,metadataKey)" }),
+      { retryServerErrors: true, ...this.retry },
+    );
+    return revisionOf(res.data.developerMetadata ?? []);
+  }
+
+  private async readExisting(tabs: string[]): Promise<SheetsSnapshot> {
     const res = await withRetry(
       async () =>
         (await this.api()).spreadsheets.get({
           spreadsheetId: this.spreadsheetId,
           ranges: tabs.map((t) => `'${t}'!A2:Z`),
           includeGridData: true,
-          fields: "sheets(properties(sheetId,title),data(rowData(values(effectiveValue))))",
+          fields: "developerMetadata(metadataId,metadataKey),sheets(properties(sheetId,title),data(rowData(values(effectiveValue))))",
         }),
       { retryServerErrors: true, ...this.retry },
     );
-    const out = new Map<string, string[][]>();
+    const out: SheetsSnapshot = new Map<string, string[][]>();
+    out.revision = revisionOf(res.data.developerMetadata ?? []);
     for (const s of res.data.sheets ?? []) {
       const title = s.properties!.title!;
       this.sheetIds.set(title, s.properties!.sheetId!);
@@ -1204,8 +1353,13 @@ export class GoogleSheetsClient implements SheetsClient {
    * All changes in one spreadsheets.batchUpdate, which Google applies
    * atomically: a record and its log row land together or not at all.
    * Values are written as plain strings (like valueInputOption RAW).
+   *
+   * With a guard, the first request creates developer metadata with the id
+   * CLAIM_BASE + guard.claim. Google refuses an id already in use, and then
+   * applies none of the requests. That also makes a retry after a server
+   * error safe: if the first try landed, the retry's claim is taken.
    */
-  async write(changes: RowWrite[]): Promise<void> {
+  async write(changes: RowWrite[], guard?: WriteGuard): Promise<void> {
     if (!changes.length) return;
     if (changes.some((c) => !this.sheetIds.has(c.tab))) await this.titles();
     const sheetId = (tab: string) => {
@@ -1213,7 +1367,7 @@ export class GoogleSheetsClient implements SheetsClient {
       if (id === undefined) throw new Error(`No tab ${tab}`);
       return id;
     };
-    const requests: sheets_v4.Schema$Request[] = changes.map((c) => {
+    const rowRequests: sheets_v4.Schema$Request[] = changes.map((c) => {
       switch (c.kind) {
         case "append":
           return { appendCells: { sheetId: sheetId(c.tab), rows: c.rows.map(toCells), fields: "userEnteredValue" } };
@@ -1233,9 +1387,27 @@ export class GoogleSheetsClient implements SheetsClient {
           };
       }
     });
+    const requests: sheets_v4.Schema$Request[] = guard
+      ? [
+          {
+            createDeveloperMetadata: {
+              developerMetadata: {
+                metadataId: CLAIM_BASE + guard.claim,
+                metadataKey: CLAIM_KEY,
+                location: { spreadsheet: true },
+                visibility: "DOCUMENT",
+              },
+            },
+          },
+          ...rowRequests,
+          ...guard.drop.map((c) => ({
+            deleteDeveloperMetadata: { dataFilter: { developerMetadataLookup: { metadataId: CLAIM_BASE + c } } },
+          })),
+        ]
+      : rowRequests;
     await withRetry(
       async () => (await this.api()).spreadsheets.batchUpdate({ spreadsheetId: this.spreadsheetId, requestBody: { requests } }),
-      this.retry,
+      { ...(guard ? { retryServerErrors: true } : {}), ...this.retry },
     );
   }
 }
@@ -1244,6 +1416,21 @@ export class GoogleSheetsClient implements SheetsClient {
 export class FakeSheetsClient implements SheetsClient {
   readonly data = new Map<string, string[][]>();
   readonly calls = { read: 0, write: 0, addTabs: 0 };
+  /** Write claims stored on the sheet, as Google keeps developer metadata ids. */
+  readonly claims = new Set<number>();
+  private readonly revisions: boolean;
+
+  /** Test hook: refuse every claim, as if Google would not take the developer metadata. */
+  refuseClaims = false;
+
+  /** `revisions: false` acts like a client without guarded writes, so the adapter falls back to read-back. */
+  constructor(opts: { revisions?: boolean } = {}) {
+    this.revisions = opts.revisions ?? true;
+  }
+
+  async revision(): Promise<SheetRevision> {
+    return revisionOf([...this.claims].map((c) => ({ metadataId: CLAIM_BASE + c, metadataKey: CLAIM_KEY })));
+  }
   /** Live Drive channels, by id. */
   readonly channels = new Map<string, { address: string; token: string; expiresAt: string; resourceId: string }>();
 
@@ -1256,13 +1443,14 @@ export class FakeSheetsClient implements SheetsClient {
     this.channels.delete(id);
   }
 
-  async read(tabs: string[]): Promise<Map<string, string[][]>> {
+  async read(tabs: string[]): Promise<SheetsSnapshot> {
     this.calls.read++;
-    const out = new Map<string, string[][]>();
+    const out: SheetsSnapshot = new Map<string, string[][]>();
     for (const t of tabs) {
       const rows = this.data.get(t);
       if (rows) out.set(t, rows.slice(1).map((r) => [...r]));
     }
+    if (this.revisions) out.revision = await this.revision();
     return out;
   }
   async addTabs(tabs: { name: string; headers: string[] }[]): Promise<void> {
@@ -1277,10 +1465,18 @@ export class FakeSheetsClient implements SheetsClient {
   beforeWrite?: (changes: RowWrite[]) => Promise<void>;
   afterWrite?: (changes: RowWrite[]) => Promise<void>;
 
-  async write(changes: RowWrite[]): Promise<void> {
+  async write(changes: RowWrite[], guard?: WriteGuard): Promise<void> {
     this.calls.write++;
     if (this.beforeWrite) await this.beforeWrite(changes);
     for (const c of changes) if (!this.data.has(c.tab)) throw new Error(`No tab ${c.tab}`);
+    if (guard && this.revisions) {
+      if (this.refuseClaims) throw Object.assign(new Error("Invalid requests[0].createDeveloperMetadata: refused"), { status: 400 });
+      if (this.claims.has(guard.claim)) {
+        throw Object.assign(new Error(`Invalid requests[0].createDeveloperMetadata: Developer metadata ID ${CLAIM_BASE + guard.claim} is already in use`), { status: 400 });
+      }
+      this.claims.add(guard.claim);
+      for (const c of guard.drop) this.claims.delete(c);
+    }
     for (const c of changes) {
       const t = this.data.get(c.tab)!;
       if (c.kind === "append") t.push(...c.rows.map((r) => [...r]));

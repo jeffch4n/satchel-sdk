@@ -20,7 +20,7 @@ This SDK is the engine. One-URL OAuth sign-in, the browser setup, and the manage
 | Recent activity with undo, and resolving a conflict in the browser | Built on Your Satchel for the private Satchel. Not a per-space activity feed |
 | Per-space permissions grid (each assistant against each space) | Not built. A member's role is `owner`, `editor`, or `reader`. An assistant's grant can narrow that further |
 | Append operations on threads (`addOpen`, `addDecided`, `removeOpen`) | Built |
-| Sheets read-back check | Built. After a version-checked write the adapter reads the row back. A write that loses that check is not applied (`VersionConflictError`, the same error as Postgres). The window Sheets cannot close is in [Conflict handling](#conflict-handling) |
+| Sheets write claims | Built. Every write claims the sheet's next revision in the same atomic request as its rows, so a write planned on an old read is refused whole and planned again. A stale version gets `VersionConflictError`, the same error as Postgres. Details in [Conflict handling](#conflict-handling) |
 | Hand-edit hashes | Built. The Sheets adapter stores `row_hash` and treats a changed hash as a conflict |
 | Owner transfer | Not built |
 | A2A wake-ups in a shared space, using endpoints in the space's own manifest | Built (see [A2A.md](A2A.md)) |
@@ -217,17 +217,18 @@ Assistants never pass `memberId`. Identity comes only from the credential.
 
 ## Conflict handling
 
-Shared spaces have more writers and humans editing by hand, so conflicts are more likely. The rules in the [README](../README.md) still hold: writers send the version they read, both versions are kept, and the user resolves it. Postgres does not apply a stale write. Sheets does not apply one the read-back can see it lost. Shared spaces add:
+Shared spaces have more writers and humans editing by hand, so conflicts are more likely. The rules in the [README](../README.md) still hold: writers send the version they read, both versions are kept, and the user resolves it. Neither Postgres nor Sheets applies a stale write. Shared spaces add:
 
 1. **Append operations don't conflict.** Most shared edits are "add this to the open list" or "mark this decided". `satchel_write` has `addOpen`, `addDecided`, and `removeOpen` (by exact text) for threads. On a version mismatch the core merges a thread when the two edits touch different fields or append different list items, and retries that merge once. A full-list replace still needs `ifVersion`.
 2. **Messages are write-once.** A message's text can't be edited after it's written, only replied to or expired, so messages never conflict. `readBy` is a set merged by union, so two agents marking it read at once both win.
 3. **Who resolves.** A conflict is logged on the store where it happened, with who wrote each version. Your Satchel can resolve one on the private Satchel, and the resolution is logged with their name. The handoff does not yet point conflicts out.
-4. **Sheets race.** Postgres checks `ifVersion` and writes the row in one transaction. Sheets has no transaction and no conditional cell update: `batchUpdate` will not skip later steps when a cell is not the value the writer expected, and a lock row would cost a write on every mutation against a limit of about 60 writes a minute per user. A successful save stays one write. The adapter stamps a writer token (a nonce plus the idempotency key) on the row, writes the row and its log line together, and reads the row back.
-   - If the token on the sheet is someone else's, the loser gets `VersionConflictError`, the same error Postgres raises, and the winner's row stays. The loser's log line is removed, so a retry of that key conflicts again instead of looking like a replay.
-   - If the same idempotency key overlaps with itself, the earliest log line wins and the other attempt returns `replayed`. A retry after a write that landed also returns `replayed` and does not write again.
-   - The read-back does not close the race completely. If writer A reads its own token back and returns, and writer B (who already read the old version) then overwrites the row and reads its own token back, both calls succeed and A's row is gone. That window is one read-back round trip.
-   - Deletes are by row index. Two deletes of the same row can both see it gone. A delete racing an update can also remove whatever row now sits at that index. A lost update whose log line is still there (the process died before the read-back) conflicts on retry while the stored version is still the one it tried to write. If a third writer has since moved the version, that retry looks like a replay, because the sheet only keeps the latest token.
-   - Households with many assistants writing the same records should use Postgres.
+4. **Sheets race.** Postgres checks `ifVersion` and writes the row in one transaction. Sheets has no transaction and no conditional cell update, and rows are found by position, so a write planned on an old read could land on a row that moved or overwrite a newer version. Each write therefore claims the sheet's next revision number, stored as developer metadata on the spreadsheet, in the same `batchUpdate` as its rows and log line. Google refuses a metadata id that is already taken and then applies nothing in the request.
+   - If anyone wrote since the writer read, its claim is taken. The adapter re-reads and plans the write again, up to four tries, so the version check and row positions are always judged against the sheet as it is. A stale version gets `VersionConflictError`; four lost races in a row give `StorageBusyError` (try again shortly).
+   - A save is one read and one write. Losing a race costs one more of each. There is no read-back.
+   - A retry after a write that landed (for example after a server error) finds its claim taken, re-reads, sees its own log line and returns `replayed` without writing again.
+   - The sheet keeps the last 10 claims. A writer whose read is more than 10 writes old could slip past; at about 60 writes a minute that is far longer than one request takes.
+   - Not covered: people inserting, deleting or sorting rows by hand while an agent writes, and custom `SheetsClient`s that don't report a revision. Those fall back to the older writer-token read-back, which catches most races but not all.
+   - Households with many assistants writing the same records may still prefer Postgres: it never has to retry.
 5. **Hand edits.** Someone editing a cell by hand doesn't bump the version. The Sheets adapter stores a hash of the row next to the version and treats a changed hash as a conflict, so a hand edit is not overwritten silently. The writer token is not part of that hash.
 
 ## Hosted setup
