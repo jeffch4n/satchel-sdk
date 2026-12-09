@@ -66,10 +66,10 @@ describe("Google Sheets adapter", () => {
     await s.sweepExpiredMessages();
     await s.recipients();
     await s.markRead("dots", inbox.map((m) => m.id));
-    expect(client.calls.read).toBe(3); // the tabs once, the log once for the writes, then one read-back
+    expect(client.calls.read).toBe(2); // the tabs once, then the log once for the writes; a claimed write needs no read-back
     expect(client.calls.write).toBe(1); // all message deletes and log rows batched into one write
 
-    // Without the cache each call reads afresh. A write is still one write; the extra read is the read-back.
+    // Without the cache each call reads afresh. A write is still one write.
     client.calls.read = client.calls.write = 0;
     const plain = new Satchel(new SheetsAdapter(client));
     await plain.write({ type: "preference", title: "Window seat" }, { agent: USER });
@@ -173,8 +173,8 @@ describe("Google Sheets adapter", () => {
     expect(kept).toMatchObject({ next: "Book", citations: { "Apr 3 to 12": ["someone-else"] } });
   });
 
-  it("read-back gives one interleaved writer VersionConflictError and keeps the winner", async () => {
-    const client = new FakeSheetsClient();
+  it("without revisions, read-back gives one interleaved writer VersionConflictError and keeps the winner", async () => {
+    const client = new FakeSheetsClient({ revisions: false });
     const satchel = new Satchel(new SheetsAdapter(client));
     await satchel.init();
     const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
@@ -239,7 +239,7 @@ describe("Google Sheets adapter", () => {
   });
 
   it("treats an overlapping retry of the same key as a replay and keeps the first record", async () => {
-    const client = new FakeSheetsClient();
+    const client = new FakeSheetsClient({ revisions: false });
     const satchel = new Satchel(new SheetsAdapter(client));
     await satchel.init();
     const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
@@ -284,7 +284,7 @@ describe("Google Sheets adapter", () => {
   });
 
   it("lets the second writer win if their write lands after the first read-back", async () => {
-    const client = new FakeSheetsClient();
+    const client = new FakeSheetsClient({ revisions: false });
     const satchel = new Satchel(new SheetsAdapter(client));
     await satchel.init();
     const created = await satchel.write({ type: "preference", title: "Budget", body: "$200" }, { agent: USER });
@@ -324,7 +324,7 @@ describe("Google Sheets adapter", () => {
   });
 
   it("conflicts a second create of the same id when the writes overlap", async () => {
-    const client = new FakeSheetsClient();
+    const client = new FakeSheetsClient({ revisions: false });
     const satchel = new Satchel(new SheetsAdapter(client));
     await satchel.init();
     const a = new SheetsAdapter(client);
@@ -361,7 +361,7 @@ describe("Google Sheets adapter", () => {
   });
 
   it("costs one write on a successful put and a second write only to drop a lost log row", async () => {
-    const client = new FakeSheetsClient();
+    const client = new FakeSheetsClient({ revisions: false });
     const satchel = new Satchel(new SheetsAdapter(client));
     await satchel.init();
     const created = await satchel.write({ type: "memory", title: "Note", body: "one" }, { agent: USER });

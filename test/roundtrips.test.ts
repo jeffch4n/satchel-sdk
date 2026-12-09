@@ -43,10 +43,10 @@ describe("Sheets round trips per tool call", () => {
     }
   });
 
-  it("reads the history with the records when writing: one read, one write, one read-back", async () => {
+  it("reads the history with the records when writing: one read, one claimed write, no read-back", async () => {
     const { call } = await setup();
-    expect(await call("satchel_write", { type: "memory", title: "new one", body: "b" })).toEqual({ read: 2, write: 1 });
-    expect(await call("satchel_send_message", { to: "muse", body: "hi" })).toEqual({ read: 2, write: 1 });
+    expect(await call("satchel_write", { type: "memory", title: "new one", body: "b" })).toEqual({ read: 1, write: 1 });
+    expect(await call("satchel_send_message", { to: "muse", body: "hi" })).toEqual({ read: 1, write: 1 });
   });
 });
 

@@ -752,6 +752,9 @@ export class Satchel {
     const skipped: { id: string; reason: string }[] = [];
     const manifest = await this.storage.getManifest();
     const run = async () => {
+      // A batch can run again when the sheet changed under it; start clean.
+      marked.length = 0;
+      skipped.length = 0;
       for (const id of ids) {
         let done = false;
         for (let attempt = 0; attempt < 3 && !done; attempt++) {
