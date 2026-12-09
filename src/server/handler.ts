@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { auth as googleAuth } from "@googleapis/sheets";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
 import { PostgresAdapter, sharedPostgresPool } from "../adapters/postgres.js";
 import type pg from "pg";
 import { PrivateNetworkError } from "../core/network.js";
 import { GitHubAdapter, GitHubFetchClient } from "../adapters/github.js";
-import { GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
+import { googleOAuth2, GoogleSheetsClient, SheetsAdapter, StorageBusyError } from "../adapters/sheets.js";
 import {
   accessProblem,
   credentialProblem,
@@ -63,12 +62,32 @@ export interface HandlerDeps {
    * Default on; SATCHEL_STORAGE_WATCH=0 turns it off.
    */
   watch?: boolean;
+  /**
+   * Run work after the response is sent, such as Vercel's or Cloudflare's
+   * `waitUntil`. When set, renewing a store's change notification no longer
+   * delays the answer. Without it, that work finishes before the response.
+   */
+  waitUntil?: (work: Promise<unknown>) => void;
 }
 
 /** A store a request touched, to start or renew its change notification afterwards. */
 export interface Touched {
   satchel: Satchel;
   target: StorageTarget;
+}
+
+/**
+ * Finish a request: run `after` (bookkeeping that must not delay the answer)
+ * and then `close`. With `waitUntil`, both happen after the response is sent;
+ * otherwise they run now, in that order.
+ */
+export async function finishLater(deps: HandlerDeps, after: (() => Promise<void>) | undefined, close: () => Promise<void>): Promise<void> {
+  if (after && deps.waitUntil) {
+    deps.waitUntil(after().catch(() => undefined).finally(close));
+    return;
+  }
+  if (after) await after().catch(() => undefined);
+  await close();
 }
 
 /** After the answer is ready: keep each touched store's change notification in step. Never fails the request. */
@@ -147,7 +166,7 @@ export function depsFromEnv(env: Record<string, string | undefined> = process.en
       if (target.kind === "github") {
         return { adapter: new GitHubAdapter(new GitHubFetchClient(target)) };
       }
-      const oauth = new googleAuth.OAuth2(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
+      const oauth = await googleOAuth2(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
       const cacheKey = tokenCacheKey(target.refreshToken);
       const cached = accessTokenCache.get(cacheKey);
       if (cached && cached.expiry > Date.now() + 60_000) {
@@ -321,6 +340,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
 
   let storage = await deps.openStorage(cred.storage);
   const opened: OpenedStorage[] = [storage];
+  let after: (() => Promise<void>) | undefined;
   try {
     // Only tool calls touch storage. initialize, tools/list and notifications
     // are answered without reading the user's sheet, which saves quota.
@@ -352,7 +372,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     // Read the whole body before closing storage, so no tool call is cut off.
     const body = await res.text();
     await server.close();
-    await keepWatching(req, deps, touched);
+    if (touched.length) after = () => keepWatching(req, deps, touched);
     return new Response(body || null, { status: res.status, headers: res.headers });
   } catch (err) {
     if (err instanceof StorageBusyError) return busy(err);
@@ -367,7 +387,9 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
       headers: { "content-type": "application/json" },
     });
   } finally {
-    await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
+    await finishLater(deps, after, async () => {
+      await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
+    });
   }
 }
 
