@@ -1,5 +1,21 @@
 import { createHash, randomBytes } from "node:crypto";
-import { sheets as googleSheets, type sheets_v4 } from "@googleapis/sheets";
+import type { sheets_v4 } from "@googleapis/sheets";
+
+/**
+ * The Google API library takes a noticeable share of a cold start, and a
+ * request that never touches a sheet (MCP initialize, tools/list) doesn't
+ * need it. Load it on first use.
+ */
+let googleLib: Promise<typeof import("@googleapis/sheets")> | undefined;
+const loadGoogle = () => (googleLib ??= import("@googleapis/sheets"));
+async function googleSheets(options: sheets_v4.Options): Promise<sheets_v4.Sheets> {
+  return (await loadGoogle()).sheets(options);
+}
+/** A Google OAuth2 client, loading the library on first use. */
+export async function googleOAuth2(clientId?: string, clientSecret?: string, redirectUri?: string) {
+  const { auth } = await loadGoogle();
+  return new auth.OAuth2(clientId, clientSecret, redirectUri);
+}
 import {
   ChangeFeedUnavailableError,
   StoreNotEmptyError,
@@ -1031,15 +1047,17 @@ const toCells = (row: string[]): sheets_v4.Schema$RowData => ({
  * Every method is one API request (two for addTabs), retried on 429.
  */
 export class GoogleSheetsClient implements SheetsClient {
-  private readonly api: sheets_v4.Sheets;
+  private sheetsApi?: Promise<sheets_v4.Sheets>;
   private sheetIds = new Map<string, number>();
 
   constructor(
     private readonly auth: sheets_v4.Options["auth"],
     private readonly spreadsheetId: string,
     private readonly retry: RetryOptions = {},
-  ) {
-    this.api = googleSheets({ version: "v4", auth });
+  ) {}
+
+  private api(): Promise<sheets_v4.Sheets> {
+    return (this.sheetsApi ??= googleSheets({ version: "v4", auth: this.auth }));
   }
 
   /** A Drive call with the same Google sign-in the Sheets calls use. */
@@ -1088,7 +1106,7 @@ export class GoogleSheetsClient implements SheetsClient {
 
   /** Create the user's Satchel spreadsheet with all tabs and headers. Returns its id. */
   static async create(auth: sheets_v4.Options["auth"], title = "Satchel"): Promise<string> {
-    const api = googleSheets({ version: "v4", auth });
+    const api = await googleSheets({ version: "v4", auth });
     const keys = Object.keys(TABS) as (keyof typeof TABS)[];
     const res = await withRetry(() =>
       api.spreadsheets.create({
@@ -1122,8 +1140,8 @@ export class GoogleSheetsClient implements SheetsClient {
 
   private async readExisting(tabs: string[]): Promise<Map<string, string[][]>> {
     const res = await withRetry(
-      () =>
-        this.api.spreadsheets.get({
+      async () =>
+        (await this.api()).spreadsheets.get({
           spreadsheetId: this.spreadsheetId,
           ranges: tabs.map((t) => `'${t}'!A2:Z`),
           includeGridData: true,
@@ -1145,7 +1163,7 @@ export class GoogleSheetsClient implements SheetsClient {
 
   private async titles(): Promise<Set<string>> {
     const res = await withRetry(
-      () => this.api.spreadsheets.get({ spreadsheetId: this.spreadsheetId, fields: "sheets.properties(sheetId,title)" }),
+      async () => (await this.api()).spreadsheets.get({ spreadsheetId: this.spreadsheetId, fields: "sheets.properties(sheetId,title)" }),
       { retryServerErrors: true, ...this.retry },
     );
     this.sheetIds.clear();
@@ -1156,8 +1174,8 @@ export class GoogleSheetsClient implements SheetsClient {
   async addTabs(tabs: { name: string; headers: string[] }[]): Promise<void> {
     if (!tabs.length) return;
     const res = await withRetry(
-      () =>
-        this.api.spreadsheets.batchUpdate({
+      async () =>
+        (await this.api()).spreadsheets.batchUpdate({
           spreadsheetId: this.spreadsheetId,
           requestBody: {
             requests: tabs.map((t) => ({ addSheet: { properties: { title: t.name, gridProperties: { frozenRowCount: 1 } } } })),
@@ -1170,8 +1188,8 @@ export class GoogleSheetsClient implements SheetsClient {
       if (id !== undefined && id !== null) this.sheetIds.set(tabs[i].name, id);
     });
     await withRetry(
-      () =>
-        this.api.spreadsheets.values.batchUpdate({
+      async () =>
+        (await this.api()).spreadsheets.values.batchUpdate({
           spreadsheetId: this.spreadsheetId,
           requestBody: {
             valueInputOption: "RAW",
@@ -1216,7 +1234,7 @@ export class GoogleSheetsClient implements SheetsClient {
       }
     });
     await withRetry(
-      () => this.api.spreadsheets.batchUpdate({ spreadsheetId: this.spreadsheetId, requestBody: { requests } }),
+      async () => (await this.api()).spreadsheets.batchUpdate({ spreadsheetId: this.spreadsheetId, requestBody: { requests } }),
       this.retry,
     );
   }
