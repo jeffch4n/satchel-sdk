@@ -1,10 +1,12 @@
 import { isIP } from "node:net";
 import { isPrivateAddress } from "../core/network.js";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import https from "node:https";
 import { monotonicFactory } from "ulid";
 import { addressedTo, ALL_AGENTS, memberOf, USER, ValidationError, type Satchel } from "../core/satchel.js";
-import type { MessageRecord, WakeEndpoint } from "../core/types.js";
+import type { Manifest, MessageRecord, WakeEndpoint } from "../core/types.js";
+import { messageEvent, SECRET_GRACE_MS, signedHeaders, type EventSecret } from "./event-webhook.js";
 import { openJson, sealJson } from "../server/credentials.js";
 import { A2A_VERSIONS, stateName, toA2AMessage, toA2ATask, type A2AVersion } from "./model.js";
 
@@ -14,6 +16,8 @@ const ulid = monotonicFactory();
 
 /** Most endpoints one agent may register. */
 export const MAX_WAKE_ENDPOINTS = 5;
+/** Most live MCP Events subscriptions one agent may hold. Apps may open one per chat. */
+export const MAX_EVENT_SUBSCRIPTIONS = 10;
 /** After this many failures in a row an endpoint is skipped until re-registered. */
 export const MAX_WAKE_FAILURES = 10;
 /** Per attempt. A2A recommends 10 to 30 seconds; a serverless request can't wait longer. */
@@ -53,6 +57,10 @@ export interface WakeReport {
   waiting: string[];
   failed: { agent: string; error: string }[];
 }
+
+/** An endpoint Satchel would still call: not failing for good, and not expired. */
+export const isLiveEndpoint = (w: WakeEndpoint, now = Date.now()): boolean =>
+  (w.failures ?? 0) < MAX_WAKE_FAILURES && (!w.expiresAt || Date.parse(w.expiresAt) > now);
 
 const defaultResolve = async (host: string) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address);
 
@@ -113,8 +121,9 @@ export async function checkWakeUrl(raw: string, resolve = defaultResolve): Promi
   return (await resolveAndCheckWakeUrl(raw, resolve)).url;
 }
 
-async function grantOf(satchel: Satchel, agent: string) {
-  const manifest = await satchel.storage.getManifest();
+const grantOf = async (satchel: Satchel, agent: string) => grantOfManifest(satchel, await satchel.storage.getManifest(), agent);
+
+async function grantOfManifest(satchel: Satchel, manifest: Manifest | null, agent: string) {
   let grant = manifest?.grants.find((g) => g.agent === agent);
   if (!grant && manifest?.space?.kind === "shared") {
     // In a shared space a member's agents have their role's access without an
@@ -157,7 +166,7 @@ export async function addWake(satchel: Satchel, agent: string, input: WakeInput,
 
   const { manifest, grant } = await grantOf(satchel, agent);
   const others = (grant.wake ?? []).filter((w) => !(w.url === url && w.mode === mode));
-  if (others.length >= MAX_WAKE_ENDPOINTS) throw new ValidationError(`An agent can have at most ${MAX_WAKE_ENDPOINTS} wake-up endpoints; remove one first`);
+  if (others.filter((w) => w.mode !== "events").length >= MAX_WAKE_ENDPOINTS) throw new ValidationError(`An agent can have at most ${MAX_WAKE_ENDPOINTS} wake-up endpoints; remove one first`);
   const endpoint: WakeEndpoint = { id: ulid(), mode, url, protocolVersion: version, createdAt: new Date().toISOString() };
   if (Object.keys(secret).length) endpoint.secret = sealJson(secret, deps.key, SECRET_PREFIX);
   grant.wake = [...others, endpoint];
@@ -172,6 +181,73 @@ export async function removeWake(satchel: Satchel, agent: string, id: string): P
   if (grant.wake.length === before) return false;
   if (!grant.wake.length) delete grant.wake;
   await satchel.storage.setManifest(manifest);
+  return true;
+}
+
+export interface EventSubscriptionInput {
+  /** Derived by the server; the same subscriber, callback and event always give the same id. */
+  id: string;
+  url: string;
+  secret: string;
+  expiresAt: string;
+  verifiedAt: string;
+}
+
+/** Save (or renew, for the same id) an MCP Events subscription for `agent`. */
+export async function addEventSubscription(satchel: Satchel, agent: string, input: EventSubscriptionInput, deps: WakeDeps): Promise<WakeEndpoint> {
+  const { manifest, grant } = await grantOf(satchel, agent);
+  const now = Date.now();
+  const old = grant.wake?.find((w) => w.id === input.id && w.mode === "events");
+  const before = old ? eventTarget(old, deps) : null;
+  const target: EventSecret = { url: input.url, secret: input.secret };
+  if (before && before.secret !== input.secret) target.previous = { secret: before.secret, until: new Date(now + SECRET_GRACE_MS).toISOString() };
+  else if (before?.previous && Date.parse(before.previous.until) > now) target.previous = before.previous;
+  const others = (grant.wake ?? []).filter((w) => w.id !== input.id && !(w.expiresAt && Date.parse(w.expiresAt) <= now));
+  if (others.filter((w) => w.mode === "events").length >= MAX_EVENT_SUBSCRIPTIONS) {
+    throw new ValidationError(`An assistant can have at most ${MAX_EVENT_SUBSCRIPTIONS} event subscriptions; end one first`);
+  }
+  const endpoint: WakeEndpoint = {
+    id: input.id,
+    mode: "events",
+    url: new URL(input.url).origin,
+    protocolVersion: "1.0",
+    secret: sealJson(target, deps.key, SECRET_PREFIX),
+    createdAt: old?.createdAt ?? new Date(now).toISOString(),
+    expiresAt: input.expiresAt,
+    verifiedAt: input.verifiedAt,
+  };
+  grant.wake = [...others, endpoint];
+  await satchel.storage.setManifest(manifest);
+  return endpoint;
+}
+
+/** Open an events subscription's sealed callback and secret. */
+export const eventTarget = (w: WakeEndpoint, deps: Pick<WakeDeps, "key">): EventSecret | null =>
+  w.secret ? openJson<EventSecret>(w.secret, deps.key, SECRET_PREFIX) : null;
+
+const eventEndpoints = (list: WakeEndpoint[] | undefined, now: number) =>
+  (list ?? []).filter((w) => w.mode === "events" && !(w.expiresAt && Date.parse(w.expiresAt) <= now));
+
+/**
+ * Give a shared space the same events subscriptions the agent has in its own
+ * Satchel, so one subscription covers every space, including ones joined
+ * later, and ending it ends it everywhere. Writes only when they differ.
+ */
+export async function copyEventSubscriptions(from: Manifest | null, agent: string, space: Satchel, spaceAgent: string): Promise<boolean> {
+  const now = Date.now();
+  const want = eventEndpoints(from?.grants.find((g) => g.agent === agent)?.wake, now);
+  const manifest = await space.storage.getManifest();
+  if (!manifest || manifest.movedTo || manifest.space?.deletedAt) return false;
+  const all = manifest.grants.find((g) => g.agent === spaceAgent)?.wake ?? [];
+  const have = all.filter((w) => w.mode === "events");
+  const mark = (w: WakeEndpoint) => `${w.id} ${w.expiresAt} ${w.secret}`;
+  if (want.length === have.length && want.every((w) => have.some((h) => mark(h) === mark(w)))) return false;
+  if (want.length && !(await space.access(spaceAgent))?.read.includes("message")) return false;
+  const { grant } = await grantOfManifest(space, manifest, spaceAgent);
+  const next = [...all.filter((w) => w.mode !== "events"), ...want.map(({ failures, lastError, lastErrorAt, ...w }) => w)];
+  if (next.length) grant.wake = next;
+  else delete grant.wake;
+  await space.storage.setManifest(manifest);
   return true;
 }
 
@@ -327,7 +403,23 @@ function sendMessageBody(m: MessageRecord, agent: string, v: A2AVersion): unknow
   };
 }
 
-async function deliver(endpoint: WakeEndpoint, m: MessageRecord, original: MessageRecord | null, agent: string, deps: WakeDeps): Promise<void> {
+async function deliver(
+  endpoint: WakeEndpoint,
+  m: MessageRecord,
+  original: MessageRecord | null,
+  agent: string,
+  deps: WakeDeps,
+  manifest: Manifest | null = null,
+): Promise<void> {
+  if (endpoint.mode === "events") {
+    const target = eventTarget(endpoint, deps);
+    if (!target) throw new Error("its saved credentials can't be opened; subscribe again");
+    const event = messageEvent(m, manifest);
+    const body = JSON.stringify(event);
+    // OpenAI's guide wants webhook-id to equal eventId, which is unique per message here.
+    await post(deps, target.url, () => signedHeaders(target, event.eventId, endpoint.id, body), body);
+    return;
+  }
   const secret = endpoint.secret ? openJson<WakeSecret>(endpoint.secret, deps.key, SECRET_PREFIX) : null;
   if (endpoint.secret && !secret) throw new Error("its saved credentials can't be opened; register it again");
   const v = endpoint.protocolVersion;
@@ -340,16 +432,22 @@ async function deliver(endpoint: WakeEndpoint, m: MessageRecord, original: Messa
   if (secret?.token) headers["x-a2a-notification-token"] = secret.token;
   const body = JSON.stringify(endpoint.mode === "a2a" ? sendMessageBody(m, agent, v) : webhookBody(m, original, agent, v));
 
+  await post(deps, endpoint.url, () => headers, body, async (res) => {
+    if (endpoint.mode !== "a2a") return;
+    const reply = (await readLimitedJson(res).catch(() => null)) as { error?: { message?: string } } | null;
+    if (reply?.error) throw new Error(`A2A error: ${reply.error.message ?? "unknown"}`);
+  });
+}
+
+/** POST with one retry on network errors, 5xx and 429. `headers` is asked again for each attempt. */
+async function post(deps: WakeDeps, url: string, headers: () => Record<string, string>, body: string, accepted?: (res: Response) => Promise<void>): Promise<void> {
   let lastError = "";
   for (let attempt = 0; attempt < 2; attempt++) {
     if (attempt) await new Promise((r) => setTimeout(r, 500));
     try {
-      const res = await timedFetch(deps, endpoint.url, { method: "POST", headers, body });
+      const res = await timedFetch(deps, url, { method: "POST", headers: headers(), body });
       if (res.ok) {
-        if (endpoint.mode === "a2a") {
-          const reply = (await readLimitedJson(res).catch(() => null)) as { error?: { message?: string } } | null;
-          if (reply?.error) throw new Error(`A2A error: ${reply.error.message ?? "unknown"}`);
-        }
+        await accepted?.(res);
         return;
       }
       lastError = `HTTP ${res.status}`;
@@ -361,6 +459,28 @@ async function deliver(endpoint: WakeEndpoint, m: MessageRecord, original: Messa
     }
   }
   throw new Error(lastError || "no response");
+}
+
+/**
+ * Ask a callback to prove it wants deliveries: it must echo a one-time
+ * challenge. Returns why it didn't, or null when it did.
+ */
+export async function verifyCallback(target: EventSecret, subscriptionId: string, deps: WakeDeps): Promise<"challenge_failed" | "timeout" | "connection_refused" | "http_4xx" | "http_5xx" | null> {
+  const challenge = randomBytes(24).toString("base64url");
+  const body = JSON.stringify({ type: "verification", challenge });
+  const headers = signedHeaders(target, `msg_verification_${randomBytes(12).toString("hex")}`, subscriptionId, body);
+  let res: Response;
+  try {
+    res = await timedFetch(deps, target.url, { method: "POST", headers, body });
+  } catch (err) {
+    if (err instanceof ValidationError) throw err;
+    return /time/i.test(`${(err as Error).name} ${(err as Error).message}`) ? "timeout" : "connection_refused";
+  }
+  if (!res.ok) return res.status >= 500 ? "http_5xx" : "http_4xx";
+  const reply = (await readLimitedJson(res).catch(() => null)) as { challenge?: unknown } | null;
+  const given = Buffer.from(typeof reply?.challenge === "string" ? reply.challenge : "");
+  const want = Buffer.from(challenge);
+  return given.length === want.length && timingSafeEqual(given, want) ? null : "challenge_failed";
 }
 
 /**
@@ -378,12 +498,12 @@ export async function wakeRecipients(satchel: Satchel, m: MessageRecord, deps: W
 
   await Promise.all(
     (await recipientsOf(satchel, m)).map(async (agent) => {
-      const endpoints = (manifest.grants.find((g) => g.agent === agent)?.wake ?? []).filter((w) => (w.failures ?? 0) < MAX_WAKE_FAILURES);
+      const endpoints = (manifest.grants.find((g) => g.agent === agent)?.wake ?? []).filter((w) => isLiveEndpoint(w));
       if (!endpoints.length) return void report.waiting.push(agent);
       const results = await Promise.all(
         endpoints.map(async (w) => {
           try {
-            await deliver(w, m, original?.type === "message" ? original : null, agent, deps);
+            await deliver(w, m, original?.type === "message" ? original : null, agent, deps, manifest);
             outcomes.set(w.id, { ok: true });
             return null;
           } catch (err) {
@@ -450,7 +570,7 @@ export async function testWake(satchel: Satchel, agent: string, id: string, deps
     readBy: [],
   };
   try {
-    await deliver(endpoint, ping, null, agent, deps);
+    await deliver(endpoint, ping, null, agent, deps, await satchel.storage.getManifest());
     return { ok: true };
   } catch (err) {
     return { ok: false, error: (err as Error).message };
@@ -461,7 +581,7 @@ export async function testWake(satchel: Satchel, agent: string, id: string, deps
 export function describeDelivery(m: MessageRecord, r: WakeReport): string {
   if (m.to === USER) return "Saved for the user; they'll see it in the Satchel app.";
   const parts: string[] = [];
-  if (r.woken.length) parts.push(`Woke ${r.woken.join(", ")} over A2A.`);
+  if (r.woken.length) parts.push(`Woke ${r.woken.join(", ")}.`);
   const later = [...r.waiting, ...r.failed.map((f) => f.agent)];
   if (later.length) {
     parts.push(

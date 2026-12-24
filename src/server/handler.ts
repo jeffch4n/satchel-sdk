@@ -20,6 +20,11 @@ import {
 } from "./credentials.js";
 import { followMove } from "./move.js";
 import { ensureWatch } from "./watch.js";
+import { eventsCall, handleEventsCall } from "./events.js";
+import { signalSetup } from "./signal.js";
+import { copyEventSubscriptions } from "../a2a/wake.js";
+import type { AgentCredential } from "./credentials.js";
+import type { Manifest } from "../core/types.js";
 import { buildMcpServer, PRIVATE_SPACE, type SpaceHandle } from "./tools.js";
 
 /** Bounded warm-lambda cache of Google OAuth access tokens (never persisted). */
@@ -33,7 +38,7 @@ function tokenCacheKey(refreshToken: string): string {
 /** Strip sealed tokens and database URLs before anything is written to logs. */
 export function redactSecrets(text: string): string {
   return text
-    .replace(/(sat1_|spc1_|satw1_|ss1_|st1_|jt1_|satr1_|satc1_|satd1_|sats1_|satt1_|sato1_|sath1_)[A-Za-z0-9_-]+/g, "$1[redacted]")
+    .replace(/(sat1_|spc1_|satw1_|ss1_|st1_|jt1_|satr1_|satc1_|satd1_|sats1_|satt1_|sato1_|sath1_|satg1_)[A-Za-z0-9_-]+/g, "$1[redacted]")
     .replace(/postgres(?:ql)?:\/\/[^\s"']+/gi, "postgres://[redacted]");
 }
 
@@ -81,6 +86,8 @@ export interface HandlerDeps {
 export interface Touched {
   satchel: Satchel;
   target: StorageTarget;
+  /** In a shared space: this agent's name there, whose event subscriptions follow its private ones. */
+  spaceAgent?: string;
 }
 
 /**
@@ -345,6 +352,16 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
   if (blocked === "expired") return unauthorized(req, deps, "Access token expired", "invalid_token");
   if (blocked === "audience") return unauthorized(req, deps, "Token was not issued for this server", "invalid_token");
 
+  const events = await eventsCall(req);
+  if (events) {
+    try {
+      const res = await handleEventsCall(events, cred, deps);
+      return res instanceof Response ? res : unauthorized(req, deps, res.problem, "invalid_token");
+    } catch (err) {
+      return failed(err, events.id);
+    }
+  }
+
   let storage = await deps.openStorage(cred.storage);
   const opened: OpenedStorage[] = [storage];
   let after: (() => Promise<void>) | undefined;
@@ -369,7 +386,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
       if (target) touched.push({ satchel, target });
       shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched, calls.writes);
     }
-    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared, approvalsUrl: deps.approvalsUrl });
+    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared, approvalsUrl: deps.approvalsUrl, wakeScript: () => signalSetup(req, cred, deps) });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
       enableJsonResponse: true,
@@ -379,24 +396,78 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
     // Read the whole body before closing storage, so no tool call is cut off.
     const body = await res.text();
     await server.close();
-    if (touched.length) after = () => keepWatching(req, deps, touched);
+    if (touched.length) after = () => followUp(req, deps, cred.agent, touched);
     return new Response(body || null, { status: res.status, headers: res.headers });
   } catch (err) {
-    if (err instanceof StorageBusyError) return busy(err);
-    const msg = redactSecrets((err as Error)?.message ?? "Internal server error");
-    console.error("[satchel/mcp]", msg);
-    const known = describeStorageError(err);
-    const error = known
-      ? { code: -32603, message: known.message, data: { category: known.category } }
-      : { code: -32603, message: "Internal error. Satchel couldn't finish this request; try again in a minute." };
-    return new Response(JSON.stringify({ jsonrpc: "2.0", id: null, error }), {
-      status: 500,
-      headers: { "content-type": "application/json" },
-    });
+    return failed(err);
   } finally {
     await finishLater(deps, after, async () => {
       await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
     });
+  }
+}
+
+/** A storage or server failure, as a JSON-RPC error without secrets. */
+function failed(err: unknown, id: string | number | null = null): Response {
+  if (err instanceof StorageBusyError) return busy(err);
+  const msg = redactSecrets((err as Error)?.message ?? "Internal server error");
+  console.error("[satchel/mcp]", msg);
+  const known = describeStorageError(err);
+  const error = known
+    ? { code: -32603, message: known.message, data: { category: known.category } }
+    : { code: -32603, message: "Internal error. Satchel couldn't finish this request; try again in a minute." };
+  return new Response(JSON.stringify({ jsonrpc: "2.0", id, error }), {
+    status: 500,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+/** After an answer: give spaces joined since the last subscribe the agent's event subscriptions, then renew watches. */
+async function followUp(req: Request, deps: HandlerDeps, agent: string, touched: Touched[]): Promise<void> {
+  const spaces = touched.filter((t) => t.spaceAgent);
+  const priv = touched.find((t) => !t.spaceAgent);
+  if (priv && spaces.length) {
+    const from = await priv.satchel.storage.getManifest().catch(() => null);
+    if (from) await Promise.all(spaces.map((t) => copyEventSubscriptions(from, agent, t.satchel, t.spaceAgent!).catch(() => false)));
+  }
+  await keepWatching(req, deps, touched);
+}
+
+export interface OpenedAgent {
+  satchel: Satchel;
+  manifest: Manifest;
+  shared: SpaceHandle[];
+  /** The private store, then each shared space once opened. */
+  touched: Touched[];
+  close(): Promise<void>;
+}
+
+/**
+ * Open the user's own store for one agent, following a move, and check that
+ * the agent is still connected. Shared spaces open on demand. `problem` says
+ * why the credential no longer works.
+ */
+export async function openAgent(cred: AgentCredential, deps: HandlerDeps): Promise<OpenedAgent | { problem: string }> {
+  const opened = [await deps.openStorage(cred.storage)];
+  const close = async () => {
+    await Promise.all(opened.map((s) => s.close?.().catch(() => undefined)));
+  };
+  try {
+    const followed = await followMove(opened[0], { key: deps.key, open: deps.openStorage });
+    if (followed.storage !== opened[0]) opened.push(followed.storage);
+    const problem = followed.manifest ? credentialProblem(cred, followed.manifest) : "This Satchel is empty or gone";
+    if (problem || !followed.manifest) {
+      await close();
+      return { problem: problem ?? "" };
+    }
+    const satchel = new Satchel(followed.storage.adapter);
+    const target = followed.movedTarget ? openTarget(followed.movedTarget, deps.key) : cred.storage;
+    const touched: Touched[] = target ? [{ satchel, target }] : [];
+    const shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched);
+    return { satchel, manifest: followed.manifest, shared, touched, close };
+  } catch (err) {
+    await close();
+    throw err;
   }
 }
 
@@ -449,7 +520,7 @@ async function sharedSpaces(
             gate: shareGate({ store: priv.storage, space: link, agent }),
           });
           const spaceTarget = movedTarget ? openTarget(movedTarget, deps.key) : target;
-          if (spaceTarget) touched.push({ satchel: space, target: spaceTarget });
+          if (spaceTarget) touched.push({ satchel: space, target: spaceTarget, spaceAgent: `${memberId}/${agent}` });
           return space;
         })()),
     };

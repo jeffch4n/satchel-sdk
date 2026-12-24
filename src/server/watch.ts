@@ -2,7 +2,7 @@ import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ChangeFeedUnavailableError, VersionConflictError } from "../core/adapter.js";
 import { Satchel, USER } from "../core/satchel.js";
 import type { Manifest, MessageRecord, StorageWatch } from "../core/types.js";
-import { MAX_WAKE_FAILURES, wakeRecipients, type WakeDeps, type WakeReport } from "../a2a/wake.js";
+import { isLiveEndpoint, wakeRecipients, type WakeDeps, type WakeReport } from "../a2a/wake.js";
 import { openJson, sealJson, type KeyRing, type StorageTarget } from "./credentials.js";
 import { describeStorageError, publicOrigin, redactSecrets, type HandlerDeps } from "./handler.js";
 
@@ -66,7 +66,7 @@ function tokenMatches(key: KeyRing, id: string, token: string | null): boolean {
 
 /** True while some agent in this store has a wake-up endpoint that still works. */
 export function wantsWatch(manifest: Manifest | null): boolean {
-  return !!manifest?.grants.some((g) => g.wake?.some((w) => (w.failures ?? 0) < MAX_WAKE_FAILURES));
+  return !!manifest?.grants.some((g) => g.wake?.some((w) => isLiveEndpoint(w)));
 }
 
 export type WatchOutcome = "started" | "renewed" | "stopped" | "unchanged" | "unavailable";

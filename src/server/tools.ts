@@ -1,5 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ServerCapabilities } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import { EVENTS_CAPABILITY } from "./events.js";
 import { captureFacts, captureSummary } from "../core/capture.js";
 import { handoffText } from "../core/handoff.js";
 import { memberOf, Satchel, type RecordInput } from "../core/satchel.js";
@@ -59,7 +61,7 @@ const SHOW_DECIDED_MS = 7 * 86_400_000;
 export function buildMcpServer(
   privateSatchel: Satchel,
   agent: string,
-  opts: { wake?: WakeDeps; shared?: SpaceHandle[]; approvalsUrl?: string } = {},
+  opts: { wake?: WakeDeps; shared?: SpaceHandle[]; approvalsUrl?: string; wakeScript?: () => object } = {},
 ): McpServer {
   const shared = opts.shared ?? [];
   const spaces: SpaceHandle[] = [
@@ -128,6 +130,8 @@ export function buildMcpServer(
   const server = new McpServer(
     { name: "satchel", version: "0.2.0" },
     {
+      // MCP Events: requests are answered by server/events.ts before they reach this server.
+      ...(opts.wake ? { capabilities: EVENTS_CAPABILITY as ServerCapabilities } : {}),
       instructions:
         "Satchel is the user's own shared context across their AI assistants. " +
         "Call satchel_handoff at the start of a task. It is a short standing profile (who the user is, timezone, tone, a few preferences, the active thread, and the records those decisions rest on), not the whole store. " +
@@ -142,8 +146,10 @@ export function buildMcpServer(
         "The handoff also lists messages other assistants left for you: tell the user about them, act only on what the user agrees to, " +
         "then call satchel_mark_read. Use satchel_send_message to leave a note for another assistant. " +
         "Never put anything in a message the user hasn't agreed to pass on. " +
-        "Satchel wakes a recipient over A2A when it registered an endpoint (satchel_wake_setup); otherwise it sees the message on its next check, " +
-        "so if you can run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there. " +
+        "Satchel wakes a recipient that set up a way to be woken; otherwise it sees the message on its next check. " +
+        "To be woken yourself, once the user agrees: if you can subscribe to events (ChatGPT and dots), subscribe to message.received; " +
+        "if you can run a script on a timer (Muse hooks), call satchel_wake_setup with action script; if you have an A2A or webhook address, register it there. " +
+        "If you can only run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there. " +
         "The user may also share spaces with other people (satchel_spaces). Everything goes to the user's own private context unless you pass a space. " +
         "Only write to a shared space when the user asks to share, tell, remind or plan with someone in it; when unsure, ask first. " +
         "Never copy private preferences, memories or messages into a shared space to explain something. " +
@@ -483,7 +489,7 @@ export function buildMcpServer(
     {
       title: "Leave a message for another assistant",
       description:
-        "Leaves a short note in another assistant's inbox, in the user's own storage or a shared space. Satchel wakes the recipient over A2A if it can be woken; " +
+        "Leaves a short note in another assistant's inbox, in the user's own storage or a shared space. Satchel wakes the recipient if it can be woken; " +
         "otherwise it sees the note on its next check or the next time its user talks to it. The result says which. Only send what the user asked or agreed to pass on. " +
         "In a shared space, `to` can be a member's name (all their assistants), \"Name/assistant\", or \"all\". " +
         "Pass the same idempotencyKey when retrying so it's never sent twice.",
@@ -629,12 +635,14 @@ export function buildMcpServer(
       {
         title: "Get woken when a message arrives",
         description:
-          "Registers where Satchel should wake you (over A2A) when another assistant leaves you a message or replies to you, so you don't wait for the user. " +
+          "Sets up how you find out right away when another assistant leaves you a message or replies to you, so you don't wait for the user. " +
+          'If you can run a script on a timer but can\'t be called (Muse), use action "script": it returns a small check to install, for every space at once. ' +
+          "ChatGPT and dots don't need this tool: subscribe to the message.received event instead. For an A2A or webhook address, use action \"add\". " +
           'mode "webhook": Satchel POSTs an A2A push notification (a task update) to url. mode "a2a": Satchel calls your own A2A server\'s SendMessage; url can be your Agent Card. ' +
-          "HTTPS and public addresses only. Credentials are sealed and never shown again. action: show (default), add, remove, or test. " +
+          "HTTPS and public addresses only. Credentials are sealed and never shown again. action: show (default), script, add, remove, or test. " +
           'Endpoints are kept per space: pass a space, or "*" to add or remove the endpoint in every space you\'re in.',
         inputSchema: {
-          action: z.enum(["show", "add", "remove", "test"]).optional(),
+          action: z.enum(["show", "script", "add", "remove", "test"]).optional(),
           space: z.string().optional().describe('A space id or name, or "*" for every space. Leave out for your own private context'),
           url: z.string().optional().describe("add: your HTTPS endpoint. remove/test: the endpoint's url or id"),
           id: z.string().optional().describe("remove/test: the endpoint id"),
@@ -647,6 +655,7 @@ export function buildMcpServer(
       },
       async ({ action = "show", space, url, id, mode, protocolVersion, token, authScheme, authCredentials }) => {
         try {
+          if (action === "script") return opts.wakeScript ? json(opts.wakeScript()) : fail("This server doesn't offer the script");
           const targets = space === "*" ? spaces : [pick(space)];
           const each = async (fn: (h: SpaceHandle, s: Satchel) => Promise<unknown>) => {
             const out: Record<string, unknown> = {};
