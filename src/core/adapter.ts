@@ -129,6 +129,13 @@ export interface StorageAdapter {
    * save a round trip. Purely an optimization; ignoring it is always correct.
    */
   expectWrites?(): void;
+
+  /**
+   * Optional: a cheap value that differs once the store has changed, so a
+   * poll can skip reading a store that hasn't. It may lag behind a write, so
+   * take it BEFORE the read it describes. Null when it isn't known.
+   */
+  changeToken?(): Promise<string | null>;
 }
 
 export interface SearchOptions {

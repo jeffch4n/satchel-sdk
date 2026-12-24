@@ -104,6 +104,38 @@ export async function leaveSpace(opts: {
   await opts.priv.unlinkSpace(link.id);
 }
 
+/**
+ * Disconnecting an assistant: stop waking it for messages in the shared
+ * spaces too. Its private grant goes with `revoke`; its wake-up endpoints in
+ * each space's manifest go here. A space that can't be reached is skipped.
+ */
+export async function stopWakingInSpaces(opts: {
+  priv: Satchel;
+  agent: string;
+  openSpace: (target: StorageTarget) => Promise<StorageAdapter>;
+  key: KeyRing;
+}): Promise<void> {
+  const manifest = await opts.priv.manifest();
+  const memberId = manifest.owner?.memberId;
+  if (!memberId) return;
+  await Promise.all(
+    (manifest.spaces ?? []).map(async (link) => {
+      try {
+        const target = openTarget(link.target, opts.key);
+        if (!target) return;
+        const { adapter } = await reach(opts.openSpace, target, opts.key, memberId);
+        const space = await adapter.getManifest();
+        const grant = space?.grants.find((g) => g.agent === `${memberId}/${opts.agent}`);
+        if (!space || !grant?.wake) return;
+        delete grant.wake;
+        await adapter.setManifest(space);
+      } catch {
+        // Gone or unreachable. Event subscriptions there end on their own within a week.
+      }
+    }),
+  );
+}
+
 /** How to remove a deleted space's storage. Each is optional; without one, the person is told what's left to do. */
 export interface SpaceRemover {
   /** Move a Google Sheet to the owner's Drive trash. */

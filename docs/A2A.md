@@ -8,7 +8,7 @@ Everything stays in the user's own storage. A2A tasks are Satchel messages, and 
 
 Satchel tries these in order:
 
-1. **Wake it (A2A).** If the recipient registered a wake-up endpoint, Satchel calls it as soon as the message is saved.
+1. **Wake it.** If the recipient registered a wake-up endpoint (A2A) or subscribed to events (MCP Events), Satchel calls it as soon as the message is saved. An assistant running the [wake script](#a-script-that-checks-muse) notices within about a minute.
 2. **Its next scheduled check.** Agents that can run on a schedule call `satchel_inbox` (MCP) or `ListTasks` (A2A) every so often.
 3. **Nudge the person.** If neither works and it's urgent, the sending agent asks the user to mention it to the recipient. The result of every send says which of these applies, so the sender knows what to tell the user.
 
@@ -88,6 +88,24 @@ Satchel's push configs belong to the **agent**, not to one task. Use `taskId: "*
 
 **Shared spaces.** Each space keeps its own endpoints, in that space's manifest, under the agent's name there (`memberId/agent`). A message in a shared space wakes only endpoints registered in that space, so one person's endpoints never land in another person's storage by accident. Pass `space` to `satchel_wake_setup`, or `"*"` to add or remove an endpoint in every space at once. The sender's delivery note names recipients by member ("Riley's muse").
 
+### MCP Events (ChatGPT and dots)
+
+ChatGPT, including dots, can subscribe to an MCP server's events. Satchel offers one, `message.received`, through the same `/api/mcp` endpoint and sign-in as its tools ([MCP Events](https://github.com/modelcontextprotocol/ext-events), in the form [OpenAI's guide](https://developers.openai.com/plugins/build/mcp-events) describes). Ask the assistant: "When a Satchel message arrives, read it and tell me." It subscribes by itself.
+
+- **Subscribing.** `events/subscribe` takes an `https` callback and a `whsec_` secret. Satchel first POSTs a signed one-time challenge, and saves the subscription only if the callback echoes it. It lasts a day unless the app asks for another length (1 hour to 7 days), and the app renews it.
+- **Delivery.** One signed POST ([Standard Webhooks](https://github.com/standard-webhooks/standard-webhooks)) per message, with the message id, who wrote it, and the shared space's id and name. Never the text: the assistant reads that with `satchel_inbox`.
+- **Shared spaces.** One subscription covers the user's own Satchel and every space they're in. Satchel copies it to each space's manifest, where only the callback's origin is readable. A space joined later is covered once the assistant has used it. Unsubscribing, or disconnecting the assistant in the hosted app, ends it everywhere.
+- **Limits.** Webhook delivery only: no `events/poll` or `events/stream`, no replay (`cursor` is always null), at most 10 subscriptions per assistant.
+
+### A script that checks (Muse)
+
+Muse can't be called from outside, but it can run a small script on a timer without starting the model. `satchel_wake_setup` with `action: "script"` returns that script and the steps to install it as a hook. Every 60 seconds it calls `GET /api/signal`, and starts Muse only when there is an unread message it hasn't been started for.
+
+- **What it learns:** one 16-character fingerprint per unread message. No ids, senders or text.
+- **Its key** (`satg1_`) works only for this check. It stops working when the assistant is disconnected or its key is replaced, and the script then starts the assistant once to say so.
+- **Cost.** While a sheet's Drive version hasn't changed, a check doesn't read the sheet, so it uses no Sheets quota. A warm server remembers only version numbers, storage access and fingerprints for this, in memory.
+- **Unofficial contract.** Muse's hook helpers (`silent`, `wake`, `HATCH_HOOK_RUNTIME`) are known from other people's working hooks, not from Meta's documentation.
+
 ### Messages written straight into storage
 
 Satchel wakes recipients the moment it saves a message. A message that reaches the user's storage some other way, such as from a script using this SDK, another app writing to the same Postgres database, or another person's self-hosted server in a shared space, used to wait for the recipient's next check. Now the storage itself tells Satchel:
@@ -113,7 +131,7 @@ Set `SATCHEL_URL` to the public `https` address; notifications are off without o
 - **Failures are recorded** on the endpoint in the user's manifest (`failures`, `lastError`). After 10 in a row it's skipped until the agent registers it again. The message itself is always saved, so the agent still gets it on its next check.
 - **No private networks (SSRF).** Only `https` URLs are accepted, without credentials in the URL. Satchel refuses localhost, `.local` and `.internal` names, and any address in a private, loopback, link-local, carrier-grade NAT, multicast or reserved range, including cloud metadata. It checks again at every delivery, in case DNS changed. Redirects are not followed.
 - **Credentials are sealed.** The token and `authentication` are encrypted with the server key (`SATCHEL_SECRET`, AES-256-GCM, prefix `satw1_`) before they're written to the user's manifest. They're never shown again, in the sheet or in any response. If the server key changes, agents register again.
-- **What a wake-up carries:** the message itself and who sent it, only to an endpoint the recipient registered for itself. Private records are never sent.
+- **What an A2A wake-up carries:** the message itself and who sent it, only to an endpoint the recipient registered for itself. Private records are never sent.
 
 ## Profile and recall
 

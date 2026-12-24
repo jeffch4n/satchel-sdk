@@ -210,13 +210,13 @@ async function run(op: string, p: Params, ctx: Ctx): Promise<unknown> {
       return pushSet(p, ctx);
     case "pushGet": {
       const configId = ctx.v === "0.3" ? str(p.pushNotificationConfigId) : str(p.id);
-      const all = await listWake(ctx.satchel, ctx.agent);
+      const all = (await listWake(ctx.satchel, ctx.agent)).filter((w) => w.mode !== "events");
       const found = configId ? all.find((w) => w.id === configId) : all[0];
       if (!found) throw new RpcError(E.taskNotFound, "No such push notification config");
       return pushView(found, taskIdOf(p, ctx.v), ctx.v);
     }
     case "pushList": {
-      const configs = (await listWake(ctx.satchel, ctx.agent)).map((w) => pushView(w, taskIdOf(p, ctx.v), ctx.v));
+      const configs = (await listWake(ctx.satchel, ctx.agent)).filter((w) => w.mode !== "events").map((w) => pushView(w, taskIdOf(p, ctx.v), ctx.v));
       return ctx.v === "0.3" ? configs : { configs, nextPageToken: "" };
     }
     case "pushDelete": {

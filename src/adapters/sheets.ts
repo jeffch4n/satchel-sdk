@@ -134,6 +134,8 @@ export interface SheetsClient {
   watch?(opts: { id: string; address: string; token: string; expiresAt: Date }): Promise<{ resourceId?: string; expiresAt?: string }>;
   /** Optional: stop a channel made by watch. */
   stopWatch?(id: string, resourceId: string): Promise<void>;
+  /** Optional: Drive's version number for this spreadsheet. Costs no Sheets quota. */
+  version?(): Promise<string | null>;
 }
 
 /** One tab per record type, plus the manifest and the change log. */
@@ -475,6 +477,10 @@ export class SheetsAdapter implements StorageAdapter {
         if (w.resourceId) await client.stopWatch!(w.id, w.resourceId);
       },
     };
+  }
+
+  async changeToken(): Promise<string | null> {
+    return (await this.client.version?.().catch(() => null)) ?? null;
   }
 
   async init(): Promise<void> {
@@ -1267,10 +1273,10 @@ export class GoogleSheetsClient implements SheetsClient {
   }
 
   /** A Drive call with the same Google sign-in the Sheets calls use. */
-  private async drive<T>(path: string, data: unknown): Promise<T> {
-    const client = this.auth as { request?: (o: { url: string; method: string; data: unknown }) => Promise<{ data: T }> };
+  private async drive<T>(path: string, data?: unknown): Promise<T> {
+    const client = this.auth as { request?: (o: { url: string; method: string; data?: unknown }) => Promise<{ data: T }> };
     if (typeof client?.request !== "function") throw new ChangeFeedUnavailableError("This Google sign-in can't call Drive");
-    const res = await withRetry(() => client.request!({ url: `https://www.googleapis.com/drive/v3/${path}`, method: "POST", data }), {
+    const res = await withRetry(() => client.request!({ url: `https://www.googleapis.com/drive/v3/${path}`, ...(data === undefined ? { method: "GET" } : { method: "POST", data }) }), {
       retryServerErrors: true,
       ...this.retry,
     });
@@ -1308,6 +1314,11 @@ export class GoogleSheetsClient implements SheetsClient {
     } catch (err) {
       if (statusOf(err) !== 404) throw err; // already gone
     }
+  }
+
+  async version(): Promise<string | null> {
+    const res = await this.drive<{ version?: string }>(`files/${encodeURIComponent(this.spreadsheetId)}?fields=version&supportsAllDrives=true`);
+    return res.version ?? null;
   }
 
   /** Create the user's Satchel spreadsheet with all tabs and headers. Returns its id. */
@@ -1518,6 +1529,9 @@ export class FakeSheetsClient implements SheetsClient {
   }
   async stopWatch(id: string): Promise<void> {
     this.channels.delete(id);
+  }
+  async version(): Promise<string | null> {
+    return String(this.calls.write);
   }
 
   async read(tabs: string[]): Promise<SheetsSnapshot> {

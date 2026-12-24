@@ -176,15 +176,23 @@ export interface WakeEndpoint {
   /**
    * "webhook": an A2A push notification (HTTP POST of a task update).
    * "a2a": Satchel calls the agent's own A2A server with SendMessage.
+   * "events": an MCP Events subscription the agent's app made (as ChatGPT does).
    */
-  mode: "webhook" | "a2a";
-  /** HTTPS only. For "a2a", the agent's JSON-RPC URL or its Agent Card URL. */
+  mode: "webhook" | "a2a" | "events";
+  /**
+   * HTTPS only. For "a2a", the agent's JSON-RPC URL or its Agent Card URL.
+   * For "events", only the callback's origin: the full address is in `secret`.
+   */
   url: string;
   /** The A2A version the receiver speaks: "1.0" or "0.3". */
   protocolVersion: "1.0" | "0.3";
   /** Sealed token and Authorization header for the receiver (satw1_…). */
   secret?: string;
   createdAt: string;
+  /** "events": the subscription ends then unless the app renews it. ISO 8601. */
+  expiresAt?: string;
+  /** "events": when the callback last proved it wants these deliveries. ISO 8601. */
+  verifiedAt?: string;
   /** Consecutive failed deliveries; the endpoint is skipped after too many. */
   failures?: number;
   lastError?: string;

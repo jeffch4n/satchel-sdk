@@ -4,6 +4,13 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ## Unreleased
 
+### Added: faster wake-ups
+
+- **MCP Events for ChatGPT and dots.** The MCP server advertises `events` and answers `events/list`, `events/subscribe` and `events/unsubscribe` for one event, `message.received`. Delivery is a signed webhook (Standard Webhooks), sent when the message is saved. The event says who wrote and in which space, never the text. The callback must echo a challenge first. Subscriptions last a day by default, 7 days at most, and are renewed by the app; they are kept sealed in the user's own manifest (`WakeEndpoint.mode` `"events"`).
+- **A wake script for Muse.** `satchel_wake_setup` with `action: "script"` returns a short bash script for Muse's hooks. Once a minute it asks `GET /api/signal` (`handleSignalRequest`) whether there is a new unread message, and starts the assistant only then. Its key (`satg1_`) can do nothing else. While a Google Sheet hasn't changed, a check costs one Drive request and no Sheets quota (`StorageAdapter.changeToken`, optional).
+- One events subscription or script covers the user's own Satchel and every shared space, including spaces joined later. `stopWakingInSpaces` removes an assistant's endpoints from shared spaces when it is disconnected.
+- Hosts need a new route for the script: see `examples/vercel/api/signal.ts`.
+
 ### Performance (Sheets Log archive)
 
 - The Sheets Log no longer grows without limit. Once it passes 1,000 rows (`LOG_ARCHIVE_AT`), the write that crosses the limit moves rows older than a week to a "Log archive" tab, keeping at least the newest 200 in the Log. The move is one guarded write: the rows are appended to the archive and deleted from the Log together, and the write lands only if nobody wrote since the Log was read. It doesn't run without revision claims. Writes read only the Log, so a save no longer slows down as history grows. A retry from the last week is still recognized.
