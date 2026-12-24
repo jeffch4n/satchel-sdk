@@ -4,6 +4,14 @@ Notable changes to `@jeffch4n/satchel-sdk`. The GitHub release for a `vX.Y.Z` ta
 
 ## Unreleased
 
+### Added (sharing rules and approvals)
+
+- Each person can set sharing rules for each shared space (`SharingRules` on the space's link in their private manifest, `Satchel.setSpaceRules`). The MCP server checks every write, message, capture and forget their assistants make there, and holds what falls outside the rules in the person's private log until they decide. Without rules, nothing changes.
+- `pendingShares`, `describeShare` and `decideShare` list, show and settle held requests. `scripts/space.ts` has `rules`, `held`, `approve` and `decline`.
+- `askFirst` on `satchel_write`, `satchel_capture` and `satchel_send_message` lets an assistant hold something itself. `satchel_inbox` with `sent: true` shows what is held and what was decided.
+- `HandlerDeps.approvalsUrl` is the page assistants send the person to.
+- Log actions `hold`, `approve` and `decline`, and `LogEvent.share`. They appear only in private logs. An adapter that stores log events by column must keep `share`; the conformance suite checks it.
+
 ### Performance (Sheets Log archive)
 
 - The Sheets Log no longer grows without limit. Once it passes 1,000 rows (`LOG_ARCHIVE_AT`), the write that crosses the limit moves rows older than a week to a "Log archive" tab, keeping at least the newest 200 in the Log. The move is one guarded write: the rows are appended to the archive and deleted from the Log together, and the write lands only if nobody wrote since the Log was read. It doesn't run without revision claims. Writes read only the Log, so a save no longer slows down as history grows. A retry from the last week is still recognized.

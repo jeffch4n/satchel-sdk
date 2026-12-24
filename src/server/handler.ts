@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { StorageAdapter } from "../core/adapter.js";
 import { Satchel } from "../core/satchel.js";
+import { shareGate } from "../core/sharing.js";
 import { PostgresAdapter, sharedPostgresPool } from "../adapters/postgres.js";
 import type pg from "pg";
 import { PrivateNetworkError } from "../core/network.js";
@@ -62,6 +63,12 @@ export interface HandlerDeps {
    * Default on; SATCHEL_STORAGE_WATCH=0 turns it off.
    */
   watch?: boolean;
+  /**
+   * Where the person approves what their assistants want to share, e.g.
+   * `https://satchel.example/api/connect/manage?tab=spaces`. Assistants pass
+   * it on. Without it they're told to use `scripts/space.ts held`.
+   */
+  approvalsUrl?: string;
   /**
    * Run work after the response is sent, such as Vercel's or Cloudflare's
    * `waitUntil`. When set, renewing a store's change notification no longer
@@ -362,7 +369,7 @@ async function dispatchMcp(req: Request, deps: HandlerDeps): Promise<Response> {
       if (target) touched.push({ satchel, target });
       shared = await sharedSpaces(satchel, cred.agent, deps, opened, touched, calls.writes);
     }
-    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared });
+    const server = buildMcpServer(satchel, cred.agent, { wake: { key: deps.key, fetch: deps.fetch, resolve: deps.resolve }, shared, approvalsUrl: deps.approvalsUrl });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // stateless
       enableJsonResponse: true,
@@ -418,6 +425,7 @@ async function sharedSpaces(
       name: link.name,
       kind: "shared" as const,
       agent: `${memberId}/${agent}`,
+      rules: link.rules,
       open: () =>
         (opening ??= (async () => {
           const target = openTarget(link.target, deps.key);
@@ -435,7 +443,11 @@ async function sharedSpaces(
           }
           // The space moved since this member last used it: keep their own link pointing at the new home.
           if (movedTarget) await priv.linkSpace({ ...link, target: movedTarget }).catch(() => undefined);
-          const space = new Satchel(storage.adapter, { ceiling });
+          const space = new Satchel(storage.adapter, {
+            ceiling,
+            // The person's own sharing rules, from their private manifest: assistants can't reach or change them.
+            gate: shareGate({ store: priv.storage, space: link, agent }),
+          });
           const spaceTarget = movedTarget ? openTarget(movedTarget, deps.key) : target;
           if (spaceTarget) touched.push({ satchel: space, target: spaceTarget });
           return space;

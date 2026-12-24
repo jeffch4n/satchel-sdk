@@ -6,10 +6,13 @@ import {
   FORGET_LIMIT,
   handoffText,
   importFiles,
+  pendingShares,
+  recordDecision,
   Satchel,
   StoreNotEmptyError,
   USER,
   ValidationError,
+  type HeldShare,
   type MessageRecord,
   type StorageAdapter,
   type ThreadRecord,
@@ -217,6 +220,25 @@ export function conformance(name: string, make: () => Promise<StorageAdapter>): 
       expect((await s.delete(id, { agent: USER, ifVersion: 1, idempotencyKey: "d1" })).status).toBe("deleted");
       expect(await s.get(USER, id)).toBeNull();
       expect((await s.history(id)).map((e) => e.action)).toEqual(["create", "delete"]);
+    });
+
+    it("keeps a held share in the log, and its decision", async () => {
+      const s = await fresh();
+      const share: HeldShare = {
+        spaceId: "spc_1",
+        spaceName: "Home",
+        agent: "mem_A/muse",
+        kind: "message",
+        title: "Dinner",
+        input: { to: "all", body: "Dinner at 7?\n“Yes” or no" },
+        reasons: ["You approve everything your assistants share here"],
+        fingerprint: "f1",
+      };
+      await s.storage.appendLog({ at: "2026-01-01T00:00:00.000Z", action: "hold", recordId: "hld_1", recordType: "message", agent: "muse", version: 0, idempotencyKey: "hld_1:hold", share });
+      const [held] = await pendingShares(s.storage);
+      expect(held).toEqual({ id: "hld_1", at: "2026-01-01T00:00:00.000Z", agent: "muse", share, state: "pending" });
+      await recordDecision(s.storage, held, "approve", USER);
+      expect(await pendingShares(s.storage)).toEqual([]);
     });
 
     it("needs a user statement or evidence to confirm", async () => {

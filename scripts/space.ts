@@ -10,6 +10,12 @@
 //   npx tsx --env-file=.env scripts/space.ts remove <credential> <space> <member name or id> [db role]
 //   npx tsx --env-file=.env scripts/space.ts leave <credential> <space>
 //   npx tsx --env-file=.env scripts/space.ts delete <credential> <space>      (owner only; deletes it for everyone)
+//   npx tsx --env-file=.env scripts/space.ts rules <credential> <space> open|ask|<kinds> [words]
+//       kinds your assistants may share without asking, e.g. message,thread
+//       words to always hold, e.g. "salary,surprise party"
+//   npx tsx --env-file=.env scripts/space.ts held <credential>                (what waits for your approval)
+//   npx tsx --env-file=.env scripts/space.ts approve <credential> <held id>
+//   npx tsx --env-file=.env scripts/space.ts decline <credential> <held id>
 //
 // Printed connection URLs are secrets: send them privately, never commit them.
 import pg from "pg";
@@ -20,6 +26,8 @@ import { openCredential, openTarget, parseKey } from "../src/server/credentials.
 import { depsFromEnv } from "../src/server/handler.js";
 import { followMove } from "../src/server/move.js";
 import { auth as googleAuth } from "@googleapis/sheets";
+import { cleanSharingRules, describeShare, pendingShares, SHARE_KINDS } from "../src/core/sharing.js";
+import { decideShare } from "../src/server/sharing.js";
 import { createPostgresMember, createSpace, deleteSpace, dropPostgresMember, joinSpace, leaveSpace } from "../src/server/spaces.js";
 
 const [command, ...args] = process.argv.slice(2);
@@ -155,6 +163,53 @@ try {
         },
       });
       console.log(`Deleted ${result.name} for everyone. ${result.storage}`);
+      break;
+    }
+    case "rules": {
+      const [credential, spaceName, allow, words] = args;
+      if (!credential || !spaceName || !allow) usage();
+      const priv = await own(credential);
+      const link = (await priv.manifest()).spaces?.find((s) => s.id === spaceName || s.name.toLowerCase() === spaceName.toLowerCase());
+      if (!link) throw new Error(`You aren't in a space "${spaceName}"`);
+      const kinds = allow.split(",").map((k) => k.trim());
+      const unknown = kinds.filter((k) => !(SHARE_KINDS as readonly string[]).includes(k));
+      if (allow !== "open" && allow !== "ask" && unknown.length) throw new Error(`Unknown kind: ${unknown.join(", ")}. Use ${SHARE_KINDS.join(", ")}`);
+      const rules = cleanSharingRules(
+        allow === "open" || allow === "ask"
+          ? { mode: allow }
+          : { mode: "rules", share: SHARE_KINDS.filter((k) => kinds.includes(k)), contact: true, money: true, words: words?.split(",") },
+      );
+      await priv.setSpaceRules(link.id, rules);
+      console.log(`Sharing rules for ${link.name}: ${JSON.stringify(rules)}`);
+      break;
+    }
+    case "held": {
+      const waiting = await pendingShares((await own(args[0] ?? usage())).storage);
+      if (!waiting.length) console.log("Nothing is waiting for your approval.");
+      for (const h of waiting) {
+        console.log(`\n${h.id}  ${h.agent} wants to share with ${h.share.spaceName}, ${h.at.slice(0, 16).replace("T", " ")}`);
+        console.log(`  Held because: ${h.share.reasons.join("; ")}`);
+        for (const line of describeShare(h.share)) console.log(`  ${line.label}: ${line.text}`);
+      }
+      break;
+    }
+    case "approve":
+    case "decline": {
+      const [credential, id] = args;
+      if (!credential || !id) usage();
+      const result = await decideShare({
+        priv: await own(credential),
+        key,
+        id,
+        decision: command,
+        openSpace: async (t) => {
+          const opened = await deps.openStorage(t);
+          if (opened.close) closers.push(opened.close);
+          return opened.adapter;
+        },
+        wake: { key },
+      });
+      console.log(result.status === "conflict" ? "It changed in the space meanwhile, so nothing was shared. Ask the assistant to try again." : `${result.status}: ${result.held.share.title}`);
       break;
     }
     default:
