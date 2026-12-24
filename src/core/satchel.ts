@@ -1,5 +1,6 @@
 import { monotonicFactory } from "ulid";
 import { VersionConflictError, type RecordWrite, type StorageAdapter } from "./adapter.js";
+import type { ShareGate } from "./sharing.js";
 import { keywordSearch, normalizeScores, type RecallHit } from "./recall.js";
 import {
   FORMAT_VERSION,
@@ -15,6 +16,7 @@ import {
   type MessageRecord,
   type RecordType,
   type Sensitivity,
+  type SharingRules,
   type SpaceLink,
   type Source,
   type Status,
@@ -129,6 +131,8 @@ export interface WriteOptions {
    * (for example a booking email) may confirm something.
    */
   confirmedBy?: "user" | "evidence";
+  /** Hold this for the person's approval whatever their sharing rules say. Only matters behind a share gate. */
+  askFirst?: boolean;
 }
 
 export type WriteResult =
@@ -186,16 +190,22 @@ const now = () => new Date().toISOString();
 export class Satchel {
   private readonly clock: () => string;
   private readonly ceiling?: { read: RecordType[]; write: RecordType[] };
+  /**
+   * Checks an assistant's writes against the person's sharing rules, on a
+   * shared space opened for that assistant. It throws to stop a write.
+   */
+  private readonly gate?: ShareGate;
 
   constructor(
     readonly storage: StorageAdapter,
-    clockOrOpts: (() => string) | { clock?: () => string; ceiling?: { read: RecordType[]; write: RecordType[] } } = now,
+    clockOrOpts: (() => string) | { clock?: () => string; ceiling?: { read: RecordType[]; write: RecordType[] }; gate?: ShareGate } = now,
   ) {
     if (typeof clockOrOpts === "function") {
       this.clock = clockOrOpts;
     } else {
       this.clock = clockOrOpts.clock ?? now;
       this.ceiling = clockOrOpts.ceiling;
+      this.gate = clockOrOpts.gate;
     }
   }
 
@@ -373,6 +383,19 @@ export class Satchel {
       for (const t of targets) if (!ids.includes(t.id)) ids.push(t.id);
       proposed.supersedes = ids;
     }
+    await this.gate?.({
+      agent: opts.agent,
+      kind: input.type,
+      title: proposed.title,
+      input,
+      askFirst: opts.askFirst,
+      ifVersion: opts.ifVersion,
+      confirmedBy: opts.confirmedBy,
+      idempotencyKey: opts.idempotencyKey,
+      toName: input.assignee && manifest?.members?.find((m) => m.memberId === input.assignee)?.name,
+      changes: existing?.title,
+      replaces: targets.length ? targets.map((t) => t.record.title) : undefined,
+    });
     const ifVersion = existing ? opts.ifVersion! : (opts.ifVersion ?? 0);
     const at = proposed.updatedAt;
     const event: LogEvent = {
@@ -460,6 +483,8 @@ export class Satchel {
       idempotencyKey?: string;
       /** Versions from a preview. If one no longer matches, nothing is forgotten. */
       expected?: { id: string; ifVersion: number }[];
+      /** Hold this for the person's approval whatever their sharing rules say. */
+      askFirst?: boolean;
     } = { agent: USER },
   ): Promise<ForgetResult> {
     const ids = [...new Set((input.ids ?? []).map((id) => id.trim()).filter(Boolean))];
@@ -512,6 +537,17 @@ export class Satchel {
         };
       }
     }
+
+    const found = matches.map(forgetMatch);
+    await this.gate?.({
+      agent: opts.agent,
+      kind: "forget",
+      title: found.length === 1 ? found[0].title : `${found.length} records`,
+      input: { ids: found.map((m) => m.id) },
+      askFirst: opts.askFirst,
+      idempotencyKey: opts.idempotencyKey,
+      matches: found,
+    });
 
     const idempotencyKey = opts.idempotencyKey ?? ulid();
     const at = this.clock();
@@ -638,6 +674,8 @@ export class Satchel {
        * and A2A servers do), so the store's change notification needn't.
        */
       wakesRecipients?: boolean;
+      /** Hold this for the person's approval whatever their sharing rules say. */
+      askFirst?: boolean;
     },
   ): Promise<{ status: "written" | "replayed"; record: MessageRecord }> {
     await this.checkWrite(opts.agent, "message");
@@ -672,11 +710,25 @@ export class Satchel {
     if (!Number.isInteger(days) || days < 1 || days > MESSAGE_MAX_DAYS) {
       throw new ValidationError(`expiresInDays must be a whole number from 1 to ${MESSAGE_MAX_DAYS}`);
     }
+    const title = (input.subject?.trim() || body.split("\n")[0]).slice(0, 80);
+    if (this.gate) {
+      const member = manifest?.members?.find((m) => m.memberId === (memberOf(to!) ?? to));
+      const everyone = to === ALL_MEMBERS || to === ALL_AGENTS;
+      await this.gate({
+        agent: opts.agent,
+        kind: "message",
+        title,
+        input: { ...input, to },
+        askFirst: opts.askFirst,
+        idempotencyKey: opts.idempotencyKey,
+        toName: member ? (memberOf(to) ? `${member.name}'s ${to.slice(member.memberId.length + 1)}` : member.name) : everyone ? "Everyone in the space" : to,
+      });
+    }
     const at = this.clock();
     const record: MessageRecord = {
       id: ulid(),
       type: "message",
-      title: (input.subject?.trim() || body.split("\n")[0]).slice(0, 80),
+      title,
       body,
       version: 1,
       status: "suggested",
@@ -946,7 +998,19 @@ export class Satchel {
   async linkSpace(link: SpaceLink): Promise<void> {
     const manifest = await this.requireManifest();
     if (manifest.space?.kind === "shared") throw new ValidationError("Spaces are listed in your own Satchel, not a shared one");
-    manifest.spaces = (manifest.spaces ?? []).filter((s) => s.id !== link.id).concat(link);
+    // Joining again or following a move must never loosen the person's rules: only setSpaceRules changes them.
+    const { rules: _ignored, ...next } = link;
+    const rules = manifest.spaces?.find((s) => s.id === link.id)?.rules;
+    manifest.spaces = (manifest.spaces ?? []).filter((s) => s.id !== link.id).concat(rules ? { ...next, rules } : next);
+    await this.storage.setManifest(manifest);
+  }
+
+  /** Private space: set what this person's assistants may share in one space without asking. */
+  async setSpaceRules(id: string, rules: SharingRules): Promise<void> {
+    const manifest = await this.requireManifest();
+    const link = manifest.spaces?.find((s) => s.id === id);
+    if (!link) throw new ValidationError(`You aren't in a space "${id}"`);
+    link.rules = rules;
     await this.storage.setManifest(manifest);
   }
 

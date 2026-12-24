@@ -5,7 +5,8 @@ import { EVENTS_CAPABILITY } from "./events.js";
 import { captureFacts, captureSummary } from "../core/capture.js";
 import { handoffText } from "../core/handoff.js";
 import { memberOf, Satchel, type RecordInput } from "../core/satchel.js";
-import { isCurrent, type ContextRecord, type Manifest, type MessageRecord, type RecordType, type SpaceKind } from "../core/types.js";
+import { HeldForApprovalError, shares } from "../core/sharing.js";
+import { isCurrent, type ContextRecord, type Manifest, type MessageRecord, type RecordType, type SharingRules, type SpaceKind } from "../core/types.js";
 import { addWake, describeDelivery, listWake, publicView, removeWake, testWake, wakeRecipients, type WakeDeps } from "../a2a/wake.js";
 
 const json = (value: unknown) => ({
@@ -29,6 +30,8 @@ export interface SpaceHandle {
   kind: SpaceKind;
   /** This agent's writer name in the space: "muse" privately, "mem_A/muse" in a shared space. */
   agent: string;
+  /** Shared space: what the person lets their assistants share here without asking. */
+  rules?: SharingRules;
   open(): Promise<Satchel>;
 }
 
@@ -38,6 +41,14 @@ const SPACE = z
   .string()
   .optional()
   .describe('A space id or name from satchel_spaces. Leave out for the user\'s own private context');
+
+const ASK_FIRST = z
+  .boolean()
+  .optional()
+  .describe("Shared spaces only: true holds this for the user's approval in Satchel before anyone else sees it. Set it when you aren't sure they agreed to share this");
+
+/** How long an assistant keeps seeing the outcome of something it tried to share. */
+const SHOW_DECIDED_MS = 7 * 86_400_000;
 
 /**
  * Build the MCP server for one agent. A new one is built per request: the
@@ -50,7 +61,7 @@ const SPACE = z
 export function buildMcpServer(
   privateSatchel: Satchel,
   agent: string,
-  opts: { wake?: WakeDeps; shared?: SpaceHandle[]; wakeScript?: () => object } = {},
+  opts: { wake?: WakeDeps; shared?: SpaceHandle[]; approvalsUrl?: string; wakeScript?: () => object } = {},
 ): McpServer {
   const shared = opts.shared ?? [];
   const spaces: SpaceHandle[] = [
@@ -90,6 +101,22 @@ export function buildMcpServer(
     return results;
   };
 
+  const whereToApprove = opts.approvalsUrl ? `at ${opts.approvalsUrl}` : "with scripts/space.ts held";
+  const heldNote =
+    `NOT shared yet. The user has to approve it first ${whereToApprove}. Tell them it's waiting there and why you wanted to share it. ` +
+    "Don't reword it, split it up or send it another way to get around their rules.";
+  /** A write that stopped: held for the user, or refused. */
+  const stopped = (err: unknown) =>
+    err instanceof HeldForApprovalError
+      ? json({
+          status: err.state === "pending" ? "held" : err.state,
+          id: err.holdId,
+          space: err.share.spaceId,
+          title: err.share.title,
+          message: err.state === "pending" ? heldNote : err.message,
+        })
+      : fail((err as Error).message);
+
   const tag = (h: SpaceHandle) => (r: ContextRecord) => (hasShared ? { ...r, space: h.id } : r);
 
   const namer = (manifest: Manifest) => (who: string) => {
@@ -125,7 +152,9 @@ export function buildMcpServer(
         "If you can only run on a schedule, call satchel_inbox every so often. If something is urgent and the recipient can't be woken, ask the user to mention it there. " +
         "The user may also share spaces with other people (satchel_spaces). Everything goes to the user's own private context unless you pass a space. " +
         "Only write to a shared space when the user asks to share, tell, remind or plan with someone in it; when unsure, ask first. " +
-        "Never copy private preferences, memories or messages into a shared space to explain something.",
+        "Never copy private preferences, memories or messages into a shared space to explain something. " +
+        "The user can set sharing rules for each space, and Satchel enforces them: a result with status held means nothing was shared and the user must approve it in Satchel. " +
+        "Tell them, and never reword or resend to get around it. If you aren't sure they agreed to share something, set askFirst: true.",
     },
   );
 
@@ -149,6 +178,7 @@ export function buildMcpServer(
           members: manifest.members?.map((m) => ({ memberId: m.memberId, name: m.name, role: m.role })),
           canRead: grant?.read ?? [],
           canWrite: grant?.write ?? [],
+          ...(h.kind === "shared" ? { sharing: sharingView(h.rules) } : {}),
         };
       });
       return json(results.map((r) => ("error" in r ? { id: r.h.id, name: r.h.name, kind: r.h.kind, error: r.error } : r.value)));
@@ -341,15 +371,16 @@ export function buildMcpServer(
           .describe("Current records this write replaces, with the version you read for each. They stay stored as history."),
         ifVersion: z.number().int().min(0).optional(),
         idempotencyKey: z.string().optional(),
+        askFirst: ASK_FIRST,
       },
     },
-    async ({ space, ifVersion, idempotencyKey, confirmedBy, ...fields }) => {
+    async ({ space, ifVersion, idempotencyKey, confirmedBy, askFirst, ...fields }) => {
       try {
         const h = pick(space);
         // `citations` replaces the whole map and is for restoring a stored thread.
         // Agents attach evidence with `cite`, one decision at a time.
         const { citations: _restoreOnly, ...input } = fields as RecordInput;
-        const result = await (await h.open()).write(input, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy });
+        const result = await (await h.open()).write(input, { agent: h.agent, ifVersion, idempotencyKey, confirmedBy, askFirst });
         if (result.status === "conflict") {
           const replaced = result.conflictOn && result.conflictOn !== result.proposed.id;
           return json({
@@ -363,7 +394,7 @@ export function buildMcpServer(
         }
         return json({ status: result.status, record: tag(h)(result.record) });
       } catch (err) {
-        return fail((err as Error).message);
+        return stopped(err);
       }
     },
   );
@@ -414,7 +445,7 @@ export function buildMcpServer(
               : undefined;
         return json({ ...result, ...(note ? { note } : {}), ...(hasShared ? { space: h.id } : {}) });
       } catch (err) {
-        return fail((err as Error).message);
+        return stopped(err);
       }
     },
   );
@@ -438,13 +469,15 @@ export function buildMcpServer(
         type: z.enum(["preference", "memory"]).optional().describe("preference for likes, rules and criteria; memory for facts and decisions"),
         space: SPACE,
         idempotencyKey: z.string().optional(),
+        askFirst: ASK_FIRST,
       },
     },
-    async ({ text, title, type, space, idempotencyKey }) => {
+    async ({ text, title, type, space, idempotencyKey, askFirst }) => {
       try {
         const h = pick(space);
-        const result = await captureFacts(await h.open(), { text, title, type }, { agent: h.agent, idempotencyKey });
-        return json({ ...captureSummary(result), space: h.id });
+        const result = await captureFacts(await h.open(), { text, title, type }, { agent: h.agent, idempotencyKey, askFirst });
+        const summary = captureSummary(result);
+        return json({ ...summary, ...(summary.held?.some((x) => x.state === "pending") ? { heldNote } : {}), space: h.id });
       } catch (err) {
         return fail((err as Error).message);
       }
@@ -472,13 +505,14 @@ export function buildMcpServer(
         threadId: z.string().optional().describe("Id of a thread this is about (in the same space)"),
         expiresInDays: z.number().int().min(1).max(90).optional().describe("Default 30"),
         idempotencyKey: z.string().optional(),
+        askFirst: ASK_FIRST,
       },
     },
-    async ({ space, idempotencyKey, ...input }) => {
+    async ({ space, idempotencyKey, askFirst, ...input }) => {
       try {
         const h = pick(space);
         const s = await h.open();
-        const result = await s.sendMessage(input, { agent: h.agent, idempotencyKey, wakesRecipients: !!opts.wake });
+        const result = await s.sendMessage(input, { agent: h.agent, idempotencyKey, wakesRecipients: !!opts.wake, askFirst });
         const message = tag(h)(result.record);
         if (result.status !== "written" || !opts.wake) return json({ status: result.status, message });
         // Wake-ups use the endpoints registered in this space's own manifest.
@@ -493,7 +527,7 @@ export function buildMcpServer(
         }
         return json({ status: result.status, message, delivery: { ...delivery, note: describeDelivery(result.record, delivery) } });
       } catch (err) {
-        return fail((err as Error).message);
+        return stopped(err);
       }
     },
   );
@@ -504,7 +538,7 @@ export function buildMcpServer(
       title: "Check messages",
       description:
         "Lists unread messages left for you, oldest first, in every space unless you name one. Checking does not mark them read. " +
-        "With sent: true, lists messages you sent and who has read them.",
+        "With sent: true, lists messages you sent and who has read them, plus anything of yours held for the user's approval before sharing, and what they decided this past week.",
       inputSchema: {
         space: SPACE,
         includeRead: z.boolean().optional(),
@@ -523,9 +557,18 @@ export function buildMcpServer(
         });
         const ok = results.flatMap((r) => ("error" in r ? [] : [r.value]));
         const errors = results.flatMap((r) => ("error" in r ? [{ space: r.h.id, name: r.h.name, error: r.error }] : []));
+        const only = space ? pick(space).id : undefined;
+        const held =
+          sent && hasShared
+            ? (await shares(privateSatchel.storage))
+                .filter((s) => s.agent === agent && (!only || s.share.spaceId === only))
+                .filter((s) => !s.decidedAt || Date.now() - Date.parse(s.decidedAt) < SHOW_DECIDED_MS)
+                .map((s) => ({ id: s.id, space: s.share.spaceId, title: s.share.title, state: s.state, at: s.at }))
+            : [];
         return json({
           messages: ok.flatMap((r) => r.messages),
           youCanMessage: hasShared ? Object.assign({}, ...ok.map((r) => r.youCanMessage)) : ok[0]?.youCanMessage ?? [],
+          ...(held.length ? { heldForApproval: held } : {}),
           ...(errors.length ? { errors } : {}),
         });
       } catch (err) {
@@ -663,4 +706,19 @@ export function buildMcpServer(
   }
 
   return server;
+}
+
+/**
+ * What an assistant is told about a space's sharing rules. Which words are
+ * held is left out, so it isn't tempted to write around them.
+ */
+function sharingView(rules: SharingRules | undefined) {
+  if (!rules || rules.mode === "open") return { approval: "not needed", ...(rules?.note ? { note: rules.note } : {}) };
+  if (rules.mode !== "rules") return { approval: "needed for everything", ...(rules.note ? { note: rules.note } : {}) };
+  return {
+    approval: "needed for some things",
+    withoutAsking: rules.share,
+    alsoHeld: "anything with details the user marked as sensitive",
+    ...(rules.note ? { note: rules.note } : {}),
+  };
 }

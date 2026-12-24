@@ -1,6 +1,7 @@
 export * from "./core/types.js";
 export * from "./core/adapter.js";
 export * from "./core/satchel.js";
+export * from "./core/sharing.js";
 export * from "./core/files.js";
 export * from "./core/fs.js";
 export * from "./core/handoff.js";
@@ -12,6 +13,7 @@ export * from "./server/credentials.js";
 export * from "./server/handler.js";
 export { lazyHandler } from "./server/lazy.js";
 export * from "./server/spaces.js";
+export * from "./server/sharing.js";
 export * from "./server/move.js";
 export * from "./server/watch.js";
 export * from "./server/events.js";

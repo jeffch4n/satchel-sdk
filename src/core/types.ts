@@ -117,7 +117,12 @@ export type ContextRecord = PreferenceRecord | MemoryRecord | ThreadRecord | Mes
 /** A record assistants should treat as true now. Old rows with neither field set are current. */
 export const isCurrent = (record: ContextRecord): boolean => !record.supersededBy && !record.forgottenAt;
 
-export type LogAction = "create" | "update" | "delete" | "conflict" | "supersede" | "forget" | "restore";
+/**
+ * `hold`, `approve` and `decline` appear only in a private log: something an
+ * assistant tried to share with a space, and what the person decided. Their
+ * `recordId` is the hold's id (hld_…), not a record's.
+ */
+export type LogAction = "create" | "update" | "delete" | "conflict" | "supersede" | "forget" | "restore" | "hold" | "approve" | "decline";
 
 /** One line of the append-only change log. Never rewritten. */
 export interface LogEvent {
@@ -131,6 +136,58 @@ export interface LogEvent {
   idempotencyKey: string;
   /** Full record after the change; for conflict, the rejected proposal. */
   record?: ContextRecord;
+  /** For hold: what the assistant tried to share. */
+  share?: HeldShare;
+}
+
+/** What an assistant can send to a shared space. "forget" is hiding records there. */
+export type ShareKind = RecordType | "forget";
+
+/**
+ * One person's rules for what their own assistants may send to one shared
+ * space without asking. Kept on the space's link in their private manifest,
+ * so other members can't see or change them. See core/sharing.ts.
+ */
+export interface SharingRules {
+  /** "open": share freely. "rules": hold what falls outside the fields below. "ask": hold everything. */
+  mode: "open" | "rules" | "ask";
+  /** With "rules": the kinds that may go straight through. */
+  share: ShareKind[];
+  /** With "rules": hold email addresses, phone numbers and street addresses. */
+  contact?: boolean;
+  /** With "rules": hold amounts of money. */
+  money?: boolean;
+  /** With "rules": hold anything that mentions one of these words or phrases. */
+  words?: string[];
+  /** Guidance in the person's own words. Shown to their assistants; the server can't enforce it. */
+  note?: string;
+}
+
+/** A write to a shared space that waits for the person's approval, complete enough to carry out later. */
+export interface HeldShare {
+  spaceId: string;
+  spaceName: string;
+  /** The writer in the space, e.g. "mem_A/muse". */
+  agent: string;
+  kind: ShareKind;
+  title: string;
+  /** The write as the assistant asked for it. */
+  input: object;
+  ifVersion?: number;
+  confirmedBy?: "user" | "evidence";
+  idempotencyKey?: string;
+  /** Recipient or assignee, by name. */
+  toName?: string;
+  /** Title of the record this updates. */
+  changes?: string;
+  /** Titles of records this replaces. */
+  replaces?: string[];
+  /** For forget: exactly what would be hidden, with the versions seen. */
+  matches?: { id: string; type: RecordType; title: string; version: number; body: string }[];
+  /** Why it was held, in sentences for the person. */
+  reasons: string[];
+  /** Recognizes a retry of the same request. */
+  fingerprint: string;
 }
 
 export interface AgentGrant {
@@ -242,6 +299,8 @@ export interface SpaceLink {
   name: string;
   target: string;
   joinedAt: string;
+  /** What this person's assistants may share here without asking. Absent: no limits. */
+  rules?: SharingRules;
 }
 
 export interface Manifest {

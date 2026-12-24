@@ -356,7 +356,8 @@ function rowToRecord(type: RecordType, row: string[]): ContextRecord {
 
 const eventToRow = (e: LogEvent, token = ""): string[] => [
   e.at, e.action, e.recordId, e.recordType, e.agent, String(e.version), e.idempotencyKey,
-  recordJson(e.record),
+  // A held share has no record; it uses the same cell, under its own key.
+  e.share ? JSON.stringify({ share: e.share }) : recordJson(e.record),
   token,
 ];
 
@@ -370,7 +371,11 @@ function rowToEvent(row: string[]): LogEvent {
     version: Number(row[5]),
     idempotencyKey: row[6],
   };
-  if (row[7]) e.record = JSON.parse(row[7]);
+  if (row[7]) {
+    const cell = JSON.parse(row[7]);
+    if (e.action === "hold") e.share = cell.share;
+    else e.record = cell;
+  }
   return e;
 }
 

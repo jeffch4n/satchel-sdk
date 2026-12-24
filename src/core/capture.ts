@@ -1,4 +1,5 @@
 import { AccessDeniedError, Satchel, USER, ValidationError } from "./satchel.js";
+import { HeldForApprovalError, type ShareState } from "./sharing.js";
 import { isCurrent, type ContextRecord, type MemoryKind, type RecordType, type Sensitivity } from "./types.js";
 
 /**
@@ -72,6 +73,7 @@ export type Extractor = (text: string) => ExtractedFact[] | Promise<ExtractedFac
 export type CaptureItem =
   | { status: "suggested"; replayed?: boolean; record: ContextRecord; quote: string }
   | { status: "duplicate"; title: string; quote: string; matchedId?: string }
+  | { status: "held"; title: string; quote: string; holdId: string; state: ShareState }
   | { status: "skipped"; title: string; quote: string; reason: string };
 
 export interface CaptureResult {
@@ -96,6 +98,8 @@ export interface CaptureOptions {
   /** Defaults to process.env. Tests pass a plain object so they never call a configured endpoint. */
   env?: Record<string, string | undefined>;
   fetch?: typeof fetch;
+  /** Hold every fact for the person's approval whatever their sharing rules say. */
+  askFirst?: boolean;
 }
 
 /** The quote stored on a captured record, or undefined when the body isn't one. */
@@ -115,6 +119,7 @@ export function captureSummary(result: CaptureResult) {
   const suggested = [];
   const duplicates = [];
   const skipped = [];
+  const held = [];
   for (const item of result.items) {
     if (item.status === "suggested") {
       suggested.push({
@@ -133,6 +138,8 @@ export function captureSummary(result: CaptureResult) {
         ...(item.quote ? { quote: item.quote } : {}),
         ...(item.matchedId ? { matchedId: item.matchedId } : {}),
       });
+    } else if (item.status === "held") {
+      held.push({ status: "held" as const, id: item.holdId, state: item.state, title: item.title });
     } else {
       skipped.push({
         status: "skipped" as const,
@@ -147,6 +154,7 @@ export function captureSummary(result: CaptureResult) {
     suggested,
     duplicates,
     skipped,
+    ...(held.length ? { held } : {}),
     note: suggested.length
       ? "Saved as suggestions only. Nothing was marked confirmed; the user confirms or dismisses them in Satchel."
       : "Nothing new was saved. Nothing was marked confirmed.",
@@ -227,7 +235,7 @@ export async function captureFacts(
             ? { decided: fact.decided ?? [], open: fact.open ?? [], next: fact.next ?? "" }
             : {}),
         },
-        { agent: opts.agent, idempotencyKey },
+        { agent: opts.agent, idempotencyKey, askFirst: opts.askFirst },
       );
     } catch (err) {
       if (err instanceof ValidationError && /private/i.test(err.message)) {
@@ -237,6 +245,10 @@ export async function captureFacts(
           quote: "",
           reason: "Private facts stay in your own Satchel and were not saved in this shared space",
         });
+        continue;
+      }
+      if (err instanceof HeldForApprovalError) {
+        items.push({ status: "held", title: fact.title, quote, holdId: err.holdId, state: err.state });
         continue;
       }
       throw err;
