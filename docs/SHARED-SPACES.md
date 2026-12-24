@@ -19,6 +19,7 @@ This SDK is the engine. One-URL OAuth sign-in, the browser setup, and the manage
 | Hosted setup and manage hub | Built at [satchel-orcin.vercel.app](https://satchel-orcin.vercel.app): browser setup (`/api/connect`), one-URL OAuth (`/api/oauth`), Your Satchel (`/api/connect/manage`) |
 | Recent activity with undo, and resolving a conflict in the browser | Built on Your Satchel for the private Satchel. Not a per-space activity feed |
 | Per-space permissions grid (each assistant against each space) | Not built. A member's role is `owner`, `editor`, or `reader`. An assistant's grant can narrow that further |
+| Sharing rules and approvals: each person decides what their assistants may share in a space without asking, and the server holds the rest | Built. See [Sharing rules and approvals](#sharing-rules-and-approvals) |
 | Append operations on threads (`addOpen`, `addDecided`, `removeOpen`) | Built |
 | Sheets write claims | Built. Every write claims the sheet's next revision in the same atomic request as its rows, so a write planned on an old read is refused whole and planned again. A stale version gets `VersionConflictError`, the same error as Postgres. Details in [Conflict handling](#conflict-handling) |
 | Hand-edit hashes | Built. The Sheets adapter stores `row_hash` and treats a changed hash as a conflict |
@@ -114,7 +115,31 @@ The server enforces this rather than trusting the assistant.
 6. **The other member's assistants never see your private space.** Nothing in a shared space's manifest points back to anyone's private space.
 7. **Review.** Your Satchel lists recent writes on the private Satchel, with undo, so a mistaken write can be reverted. Undo is a new write from the log, not a rewrite. That list is the private store's log, not each shared space's.
 
+8. **Sharing rules.** Each person can set what their assistants may share in a space without asking. The server holds anything outside the rules until that person approves it.
+
 A member who can read a shared space can copy what is in it, and removing a member does not erase what they already saw.
+
+## Sharing rules and approvals
+
+Rules belong to one person and one space. They sit on the space's link in that person's private manifest (`spaces[].rules`), so other members can't see or change them, and no tool lets an assistant change them.
+
+| Field | Meaning |
+| --- | --- |
+| `mode` | `open`: nothing is held. `ask`: everything is held. `rules`: the fields below decide. No rules at all means `open`. Rules that can't be read count as `ask` |
+| `share` | Kinds that may go straight through: `message`, `preference`, `memory`, `thread`, `forget` |
+| `contact`, `money` | Also hold email addresses, phone numbers and street addresses, or amounts of money |
+| `words` | Also hold anything that mentions one of these words or phrases |
+| `note` | Guidance in the person's words. Assistants see it in `satchel_spaces`; the server doesn't enforce it |
+
+With `rules`, text that looks like a password, ID or account number is always held.
+
+**Where it's enforced.** The MCP handler opens a shared space with a gate (`shareGate`), and `Satchel` calls it in `write`, `sendMessage` and `forget` after validating the request and before touching storage. `satchel_capture` goes through `write`. Reads, forget previews and read marks aren't held. If the hold can't be saved, the write fails.
+
+**Holding.** The request is saved in the person's **private** log as a `hold` event. Nothing about it reaches the space, its log, or the other members. The assistant gets `status: "held"` with where to approve. Retrying with the same key, or with the same content while it waits, returns the same hold. An assistant can also pass `askFirst: true` to hold something itself.
+
+**Deciding.** `decideShare` records `approve` or `decline`. Approving carries out the original request as that assistant, with the usual role, version and conflict checks, and wakes a message's recipients. If the record changed in the space meanwhile, nothing is written and the request is closed. Use Your Satchel on the hosted app, or `scripts/space.ts rules`, `held`, `approve` and `decline`. Self-hosted servers can set `HandlerDeps.approvalsUrl` to their own page; that page must authenticate the person, never an assistant's key.
+
+**Limits.** The check matches kinds, patterns and words. It doesn't understand meaning, so an assistant that paraphrases can get past a word rule; `ask` is the strict setting. The rules cover what goes through Satchel's server. They can't stop someone, or an assistant with its own Google Drive or database access, from editing the shared storage directly. What was held stays in the person's own log after a decision, like the rest of their history.
 
 ## Sharing and permissions per backend
 
@@ -203,7 +228,7 @@ All existing tools take an optional `space` argument (id or name). Without it, r
 
 | Tool | Change |
 | --- | --- |
-| `satchel_spaces` | Lists the spaces this assistant can use, with their names, kinds, and the assistant's permissions in each. |
+| `satchel_spaces` | Lists the spaces this assistant can use, with their names, kinds, the assistant's permissions in each, and whether sharing there needs approval. |
 | `satchel_handoff` | Returns one section per space: "Your context", then "Home (shared with Riley)". Unread messages come first, then a short standing profile (identity, timezone, tone, a few preferences) and the active thread, with the record ids behind decided items. It is not the whole space. Superseded and forgotten records are left out. |
 | `satchel_recall` | The current records in the named spaces most relevant to a query, best match first, with `space` on each. Private, superseded, and forgotten records are left out, and nothing crosses from another person's private Satchel. |
 | `satchel_list`, `satchel_get` | Results carry `space`. Record ids are unique per space, so `get` takes the space too. `list` is the current dump; recall is the lookup. |
